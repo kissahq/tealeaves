@@ -73,7 +73,7 @@ Any client that speaks MCP over HTTP with a bearer token can ask about people, m
 
 From another device, put the MCP server [behind your reverse proxy](reverse-proxy.md#the-mcp-server).
 
-- An app can search your messages only if [you let it](#let-an-app-search-your-messages).
+- An app can search your messages only if [you let it](#apps-and-your-messages).
 - Every answer uses stand-ins, for every token, unless the privacy level of connected apps is As written. Every call is listed under Apps, with what it returned under Requests.
 - The list of calls has no words that an app sent, such as what it searched for, only how long they were.
 - A search is compared with summaries that have stand-ins, so a name finds nothing by itself. An AI client asks about someone by
@@ -89,7 +89,7 @@ From another device, put the MCP server [behind your reverse proxy](reverse-prox
 
 The tools and their parameters are listed in [what 1.x keeps stable](../reference/stability.md#mcp-tools).
 
-## Let an app search your messages
+## Apps and your messages
 
 With "Summaries and search" an app finds conversation summaries. You can also let it search the messages themselves, by their
 words. That is a question of its own for each token, **Search your messages** on the Apps page, and the answer is No until you change it:

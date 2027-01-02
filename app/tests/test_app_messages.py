@@ -1010,3 +1010,70 @@ def test_an_ok_for_apps_goes_by_their_level_and_not_by_the_outside_model(apps, p
     outside_key.settle(apps.conn, apps.c, new=True)
     apps.conn.commit()
     assert said(apps.ask("soup")) == ["soup"]
+
+
+def test_what_only_the_last_look_finds_goes_from_the_index_too(apps, monkeypatch):
+    """A find that teaches no name: the answer is made again from what is left, in the same call."""
+    from test_cov_anonymiser import FakeEngine
+    from tealeaves.privacy import anonymiser
+    apps.talk(apps.with_ben, "soup at 70 11 24", "another soup")
+    apps.ready()
+    apps.never_ask()
+    monkeypatch.setattr(anonymiser, "_PRESIDIO", {"engine": FakeEngine([("70 11 24", "PHONE_NUMBER", 0.9)])})
+    out = apps.ask("soup")
+    assert len(said(out)) == 2 and "70 11 24" not in json.dumps(out) + str(apps.texts())
+    assert {"soup at [PHONE]", "another soup"} <= set(apps.texts())
+    assert apps.ask("24")["total"] == 0
+    true_to_now(apps)
+
+
+def test_the_worker_sees_what_there_is_to_do(apps):
+    apps.ready()
+    look = lambda: (am.queue_due(apps.conn, apps.c), queued(apps))[1]  # noqa: E731
+    queued(apps)
+    assert look() == []
+    apps.talk(apps.with_ben, "soup")
+    queued(apps)
+    assert look() == ["app_messages_read"]
+    apps.conn.execute("UPDATE persons SET display_name = 'Zorbina Vexmar' WHERE id = %s", (apps.ada,))
+    assert look() == ["app_messages"]
+    apps.level("as_written")
+    apps.ready()
+    apps.talk(apps.with_ben, "stew")
+    queued(apps)
+    assert look() == ["app_messages"]
+
+
+@pytest.mark.parametrize("held", ("writers", "index", "row"))
+def test_a_job_that_waits_too_long_ends_and_goes_on_later(apps, monkeypatch, held):
+    monkeypatch.setattr(am, "JOB_WAIT_S", 0.5)
+    apps.talk(apps.with_ben, "soup")
+    with db.connect() as other:
+        if held == "writers":
+            other.execute("SELECT pg_advisory_xact_lock(hashtextextended('tealeaves.app_texts', 0))")
+        elif held == "index":
+            other.execute("LOCK TABLE app_texts IN EXCLUSIVE MODE")
+        else:
+            chats.hold_people(other)
+            other.execute("LOCK TABLE app_texts IN SHARE MODE")
+        assert am.work(apps.conn, apps.c, Model(), with_model=True) is False
+        other.rollback()
+    apps.ready()
+    assert "soup" in apps.texts()
+
+
+def test_an_answer_that_waits_too_long_says_ask_again(apps, monkeypatch):
+    from test_cov_anonymiser import FakeEngine
+    from tealeaves.privacy import anonymiser
+    monkeypatch.setattr(am, "WAIT_S", 0.3)
+    apps.talk(apps.with_ben, "soup at 70 11 24")
+    apps.ready()
+    apps.never_ask()
+    monkeypatch.setattr(anonymiser, "_PRESIDIO", {"engine": FakeEngine([("70 11 24", "PHONE_NUMBER", 0.9)])})
+    with db.connect() as other:
+        other.execute("SELECT pg_advisory_xact_lock(hashtextextended('tealeaves.app_texts', 0))")
+        with pytest.raises(server.Refused) as e:
+            apps.ask("soup")
+        assert str(e.value) == server.BUSY
+        other.rollback()
+    assert "70 11 24" not in json.dumps(apps.ask("soup"))

@@ -15,7 +15,7 @@
 }}}
 {%- endmacro %}
 {% macro may_search(id, now, last=false) %}
-<fieldset class="reach"><legend>Search your messages</legend>
+<fieldset class="reach"><legend{% if id != 'new' %} class="visually-hidden"{% endif %}>Search your messages</legend>
 {% for value, label in messages.choices.items() %}<label><input type="radio" name="message_search" value="{{ value }}"{{ ' checked' if value == now }} aria-describedby="{{ id }}-{{ value }}"> <span>{{ label }}<br><span class="muted" id="{{ id }}-{{ value }}">
 {%- if value == 'off' %}{{ "What was prepared is deleted." if last else "The app can't read them." }}
 {%- elif value == 'own' %}Answers go to addresses on your network only.
@@ -43,11 +43,11 @@
 <td class="name">{{ t.name }}<br><span class="muted">Ends in {{ t.last4 }}. Created {{ t.created.strftime('%-d %b') }}.{% if t.expired %} <span class="bad">Stopped working on {{ t.expires.strftime('%-d %b') }}.</span>{% elif t.expires %} Stops working on {{ t.expires.strftime('%-d %b %Y') }}.{% endif %}{% if t.grace %} The old value works until {{ t.grace.strftime('%H:%M') }}.{% endif %}</span></td>
 <td>{{ t.used }}</td>
 <td>{{ t.can }}
+{% if t.messages != 'off' %}<p>Searches your messages, {{ 'on your network, as you said' if t.messages == 'own' else 'outside' }}.</p>{% endif %}
 <details class="scope"><summary>Change</summary>
 <form method="post" action="/apps/tokens/{{ t.id }}/scope"><input type="hidden" name="preset" value="custom">
 {% for name, label in tools.items() %}<label><input type="checkbox" name="tool" value="{{ name }}"{% if name in t.scope %} checked{% endif %}> {{ label }}</label>{% endfor %}
 <button>Save</button></form></details>
-{% if t.messages != 'off' %}<p>Searches your messages, {{ 'on your network, as you said' if t.messages == 'own' else 'outside' }}.</p>{% endif %}
 <details class="scope"><summary aria-label="Search your messages with {{ t.name }}">Search your messages</summary>
 <form method="post" action="/apps/tokens/{{ t.id }}/messages">{{ may_search('may-' ~ t.id, t.messages, messages.only == t.id) }}
 <button{{ off('apps', 'demo-apps') }}>Save</button></form></details></td>

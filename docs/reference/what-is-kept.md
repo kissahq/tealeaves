@@ -44,7 +44,7 @@ else signs in.
 
 ## What connected apps may search
 
-While you let an app [search your messages](../guides/outside-models-and-mcp.md#let-an-app-search-your-messages), the server keeps them a second
+While you let an app [search your messages](../guides/outside-models-and-mcp.md#apps-and-your-messages), the server keeps them a second
 time as the app may read them: with stand-ins, or as written on that privacy level, without the names of people you forgot or keep out. With
 them are an index of their words and a keyed hash of each name that was looked for. They go with the messages, in the same step: with Forget,
 Delete, keeping someone or a chat out, and an edit. Forget also takes every conversation in which the person was named. When no token may search messages any more, and when

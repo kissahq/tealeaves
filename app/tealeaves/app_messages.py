@@ -1,5 +1,5 @@
 """What a connected app searches when you let it search your messages (#295): each conversation as an app may read it, with an index of
-the words in that (migration 078). search.py looks in it with APPS, as your own search does in the index of search_index.py with PAGE.
+the words in that (migration 079). search.py looks in it with APPS, as your own search does in the index of search_index.py with PAGE.
 
 Everything in an answer, its refusals and the time it takes depends only on text that an app may read. So nothing here is made from
 the messages themselves:
@@ -159,8 +159,9 @@ def queue(conn) -> None:
     jobs.enqueue(conn, JOB, {}, priority=PRIORITY)
 
 
-# What to read: conversations that are whole in the index of your own search, and not here
-_DUE = f"""{search_index._FROM} AND {search_index._DONE} IS TRUE
+# What to read: conversations that are whole in the index of your own search, and not here. CASE: Postgres would take it that hardly any
+# has the same hash in both, and look through all chats for each
+_DUE = f"""{search_index._FROM} AND CASE WHEN {search_index._DONE} THEN true ELSE false END
            AND NOT EXISTS (SELECT 1 FROM app_texts a WHERE a.session_id = s.id AND a.whole)"""
 _NOW = f"""AND NOT EXISTS (SELECT 1 FROM app_texts a WHERE a.session_id = s.id AND a.failed_at > now() - interval '{AGAIN_AFTER}')"""
 
@@ -506,11 +507,14 @@ class _Part:
 
 def _bodies(conn, sessions: list[int]) -> dict[int, list[tuple[int, str]]]:
     """The messages of some conversations that may be searched, those that the index of your own search has the words of. Not one of more
-    than search_index.READ characters, which nobody writes: its end would have to be cut off before it is checked."""
+    than search_index.READ characters, which nobody writes: its end would have to be cut off before it is checked. OFFSET 0: Postgres
+    would read the whole chat for each of its conversations."""
     out: dict[int, list[tuple[int, str]]] = {sid: [] for sid in sessions}
     for sid, mid, body in conn.execute(
-            f"""SELECT s.id, m.id, m.body {search_index._FROM.replace("WHERE", '''JOIN messages m ON m.chat_id = s.chat_id AND m.sent_at BETWEEN s.started_at AND s.ended_at
-                WHERE''')} AND {search_index._DONE} IS TRUE AND s.id = ANY(%s) AND m.body <> '' AND length(m.body) <= {search_index.READ}
+            f"""SELECT s.id, m.id, m.body {search_index._FROM.replace("WHERE", '''CROSS JOIN LATERAL (
+                  SELECT id, body, media_type, sent_at, sender_person_id FROM messages
+                  WHERE chat_id = s.chat_id AND sent_at BETWEEN s.started_at AND s.ended_at OFFSET 0) m WHERE''')}
+                AND {search_index._DONE} AND s.id = ANY(%s) AND m.body <> '' AND length(m.body) <= {search_index.READ}
                 AND coalesce(m.media_type, '') <> 'service'
                 AND NOT EXISTS (SELECT 1 FROM persons w WHERE w.id = m.sender_person_id AND (w.excluded OR w.forgotten_at IS NOT NULL))
                 ORDER BY s.id, m.sent_at, m.id""", (sessions,)):
