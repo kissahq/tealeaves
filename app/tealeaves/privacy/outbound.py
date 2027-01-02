@@ -23,6 +23,7 @@ from psycopg.types.json import Jsonb
 
 from .. import config as cfg
 from .. import outside_key
+from .. import outside_service
 from .. import words as vocab
 from ..llm import LLMError
 from . import gate, level
@@ -35,15 +36,18 @@ log = logging.getLogger(__name__)
 class Gate:
     """What the LLM client asks for before it calls the outside model. Made only here. still: raises when what is sent may not
     leave any more, asked again before each further try (#595). It may return the alias and the key that an admin added in Settings,
-    which then go with the next try (#8). once: no second try."""
+    which then go with the next try (#8), and the address where that is for another service, which is asked there and not through the
+    gateway. once: no second try. room: raises when a second question of so many tokens doesn't fit in the month's budget any more."""
 
-    def __init__(self, still=None, once: bool = False):
-        self._still, self.once = still or (lambda: None), once
+    def __init__(self, still=None, once: bool = False, room=None):
+        self._still, self.once, self.room = still or (lambda: None), once, room or (lambda tokens: None)
         self.alias: str | None = None
         self.key: str | None = None
+        self.address: str | None = None
 
     def still(self) -> None:
-        self.alias, self.key = self._still() or (None, None)
+        self.alias = self.key = self.address = None
+        self.alias, self.key, self.address = self._still() or (None, None, None)
 
 
 GATE = Gate()  # for the app's own test, which has no text from your conversations
@@ -345,36 +349,49 @@ def _model_of_now(conn, c: cfg.Config, made: str | None) -> outside_key.Target:
 def _ask_gateway(conn, c: cfg.Config) -> bool:
     """For a key from Settings: the gateway says now that it has the routes, that its log can't hold a key, and that it has no outside
     model of its own. The worker's record of that can be a minute old. False where no such key is used, and then nothing is asked.
-    Asked before any lock, as it can take a while. No answer, or another one, and the request waits."""
+    Another service is asked without the gateway, so then it isn't asked either.
+    Asked before any lock, as it can take a while. No answer within ROUTES_TIMEOUT in all, or another one, and the request waits."""
     import httpx
 
     from .. import models, runs
-    from ..llm import ModelServerDown, ROUTES_TIMEOUT
+    from ..llm import ModelServerDown, ODD, ROUTES_TIMEOUT
     to = outside_key.target(conn, cfg.Config.load(conn))
-    if to.kind != "page" or to.why:
+    if to.kind != "page" or to.why or to.service:
         return False
     try:
-        there = models.by_name(models.described(c, runs.read_routes(c, timeout=ROUTES_TIMEOUT) or []))
-    except httpx.TransportError as e:
+        there = outside_service.within(ROUTES_TIMEOUT, lambda: models.by_name(
+            models.described(c, runs.read_routes(c, timeout=ROUTES_TIMEOUT) or [])), outside_service.GATEWAY)
+        ready, own = outside_key.routes_there(conn, there) and outside_key.log_is_quiet(conn, there), outside_key.env_has(conn, c, there)
+    except (httpx.TransportError, TimeoutError) as e:
         raise ModelServerDown(f"nothing was sent, because the model gateway isn't answering: {type(e).__name__}", gateway=True) from e
-    except (httpx.HTTPError, ValueError):  # another answer than its list of models says nothing
-        there = {}
-    if not (outside_key.routes_there(conn, there) and outside_key.log_is_quiet(conn, there)):
+    except (httpx.HTTPError, httpx.InvalidURL, *ODD, RecursionError):  # another answer than its list of models says nothing
+        ready = own = None
+    if not ready:
         raise GateShut(f"waits until there is an outside model to ask: {outside_key.LOUD}")
-    if outside_key.env_has(conn, c, there) is not False:
+    if own is not False:
         raise GateShut("waits for a moment: the model gateway was changed")
     return True
 
 
-def _way(conn, now: outside_key.Target, asked: bool) -> tuple[str, str] | None:
-    """The gateway's name and the key for a request with a key from Settings. None for the gateway's own. asked: what _ask_gateway said."""
+def _way(conn, now: outside_key.Target, asked: bool) -> tuple[str, str, str | None] | None:
+    """The gateway's name, the key and, for another service, its address, for a request with a key from Settings. None for the gateway's own. asked: what _ask_gateway said."""
     if now.kind != "page":
         return None
-    if not asked:
+    if not asked and not now.service:
         raise GateShut("waits for a moment: the outside model was changed while this was made ready")
-    if not (key := outside_key.read(conn)):
+    if not (held := outside_key.opened(conn)):
         raise GateShut("waits until there is an outside model to ask: the key can't be read")
-    return now.alias, key
+    return now.alias, *held
+
+
+def _room(conn, c: cfg.Config) -> Callable[[int], None]:
+    """What raises OverBudget when a request of so many tokens doesn't fit in what is left of the month's budget."""
+    budget = int(c.get("analysis.outside.monthly_token_budget") or 0)
+
+    def room(tokens: int) -> None:
+        if budget and (used := month_tokens(conn)) + tokens > budget:
+            raise OverBudget(tokens, used, budget)
+    return room
 
 
 def _minted(clean) -> bool:
@@ -419,9 +436,7 @@ def send_to_outside(conn, c: cfg.Config, llm, job_id: int, job_type: str, clean:
             """SELECT 1 FROM outbound_pending WHERE job_id = %s AND status = 'rejected' AND (%s OR (payload->>'optional')::boolean)""",
             (job_id, job_type in YOUR_WORD)).fetchone():
         raise Declined("you rejected this kind of payload for this job")
-    budget = int(c.get("analysis.outside.monthly_token_budget") or 0)
-    if budget and (used := month_tokens(conn)) + est_tokens > budget:
-        raise OverBudget(est_tokens, used, budget)
+    _room(conn, c)(est_tokens)
 
     mode = "always" if cfg.Config.load(conn).get("analysis.outside.require_preview") == "always" \
         else c.get("analysis.outside.require_preview") or "per_job_type"  # chosen since the job began, it holds for this one too
@@ -472,20 +487,24 @@ def send_to_outside(conn, c: cfg.Config, llm, job_id: int, job_type: str, clean:
     _log(conn, "outside", clean, job_id, approved_by, preview_shown, est_tokens, holds=holds, on=on, provider=to.provider)
     conn.commit()
 
-    def still() -> tuple[str, str] | None:
+    def still() -> tuple[str, str, str | None] | None:
         asked = _ask_gateway(conn, c)
         _may_leave(conn, clean, on)
         _still_goes_outside(conn, c, job_type)
+        if _kept_out(conn, person_ids):
+            raise NotAllowed("job involves an excluded person; it never goes to the outside model")
+        if not lock_sources(conn, session_ids):
+            raise SourceGone("a conversation this was made from was deleted meanwhile; it is made again from what is left")
         if wanted and not wanted():
             raise SourceGone(UNWANTED)
         way = _way(conn, _model_of_now(conn, c, to.mark), asked)
         conn.commit()  # nothing stays open while the model reads
         return way
-    gate_of_it = Gate(still)
+    gate_of_it = Gate(still, room=_room(conn, c))
     gate_of_it.still()  # the log and the locks can have been waited for
     try:
         answer = llm.complete_json(job_type, messages, schema, route="outside", gate=gate_of_it)
-    except (LLMError, GateShut, SourceGone):
+    except (LLMError, GateShut, SourceGone, NotAllowed, OverBudget):
         conn.commit()  # what the answers cost counts towards the month's budget, also when the job fails on them
         raise
     if key:
@@ -548,20 +567,18 @@ def send_test(conn, c: cfg.Config, llm, job_id: int, messages: list[dict], schem
     clean = Anonymiser(conn, c, name_detector=None).pseudonymise(
         {"messages": messages}, purpose="outside:model_test", sweep=False, keep=frozenset({"messages"}))
     est_tokens = len(clean.json()) // 3 + 1500
-    budget = int(c.get("analysis.outside.monthly_token_budget") or 0)
-    if budget and (used := month_tokens(conn)) + est_tokens > budget:
-        raise OverBudget(est_tokens, used, budget)
+    _room(conn, c)(est_tokens)
     _log(conn, "outside", clean, job_id, "test", False, est_tokens, provider=to.provider)
     conn.commit()
 
-    def still() -> tuple[str, str] | None:
+    def still() -> tuple[str, str, str | None] | None:
         if not cfg.outside_enabled(cfg.Config.load(conn)):
             raise NotAllowed("nothing is sent to an outside model while that is off")
         asked = _ask_gateway(conn, c)
         way = _way(conn, _model_of_now(conn, c, to.mark), asked)
         conn.commit()
         return way
-    gate_of_it = Gate(still, once=True) if to.kind == "page" else GATE
+    gate_of_it = Gate(still, once=True) if to.kind == "page" else Gate(room=_room(conn, c))
     gate_of_it.still()
     return llm.complete_json("model_test", clean.payload["messages"], schema, route="outside", gate=gate_of_it)
 

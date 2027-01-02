@@ -421,7 +421,8 @@ p.aside { margin: 0.5rem 0 0; }
 
 .undo { display: flex; flex-wrap: wrap; gap: 0.5rem 1.25rem; align-items: center; margin: 1.5rem 0; padding: 0.9rem 1rem; border-left: 3px solid var(--hojicha); background: var(--paper-deep); }
 .undo p { margin: 0; flex: 1 1 24rem; font: 1.05rem/1.5 var(--serif); }
-.choice fieldset { border: 0; padding: 0; margin: 0 0 0.75rem; }
+.choice fieldset { border: 0; padding: 0; margin: 0 0 0.75rem; min-width: 0; }  /* or a field in it is wider than a phone */
+.choice #address { width: 100%; max-width: 26rem; }
 .choice legend { font: 1.2rem var(--serif); margin-bottom: 0.4rem; }
 .choice label { display: block; padding: 0.3rem 0; }
 .find { display: flex; flex-wrap: wrap; gap: 0.5rem 0.75rem; align-items: center; margin: 2rem 0 0.5rem; }
