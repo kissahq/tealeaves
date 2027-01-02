@@ -1047,6 +1047,7 @@ def test_the_worker_sees_what_there_is_to_do(apps):
 @pytest.mark.parametrize("held", ("writers", "index", "row"))
 def test_a_job_that_waits_too_long_ends_and_goes_on_later(apps, monkeypatch, held):
     monkeypatch.setattr(am, "JOB_WAIT_S", 0.5)
+    apps.ready()
     apps.talk(apps.with_ben, "soup")
     with db.connect() as other:
         if held == "writers":
