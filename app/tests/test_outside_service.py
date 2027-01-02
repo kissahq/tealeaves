@@ -45,13 +45,14 @@ def test_a_public_services_address_is_taken(typed, is_):
         "", "api.example.com/v1", "http://api.example.com/v1", "ftp://api.example.com", "https://", "https:///v1", "https://a:b@api.example.com/",
         "https://a@api.example.com/", "https://api.example.com/v1?a=b", "https://api.example.com/v1#a", "https://api.example.com/?",
         "https://api.example.com\\@b.example.com/", "https://api.example.com/%2e%2e/", "https://api.example.com/a b", "https://api.example.com/a\nb",
-        "https://api.example.com//v1", "https://api.example.com:/v1", "https://api.example.com:+443/", "https://api.example.com/" + "a" * 300)],
+        "https://api.example.com//v1", "https://api.example.com:/v1", "https://api.example.com:+443/", "https://api.example.com/" + "a" * 300, "http\u017f://api.example.com/v1",
+        "https://api.example.com/re\u017fponses", "https://api.example.com/\u212aey")],
     *[(x, "LLM_READER") for x in (
         "https://localhost/v1", "http://ollama:11434/v1", "https://nas.local", "https://metadata.google.internal/", "https://a.home.arpa", "https://a.lan",
         "http://192.168.1.5:11434/v1", "https://127.0.0.1", "https://[::1]/v1", "https://[fd00::5]:8443", "https://169.254.169.254/latest")],
     *[(x, "in numbers can't be used") for x in (
         "https://8.8.8.8/v1", "https://[2606:4700::1]/", "https://2130706433/", "https://0x7f000001/", "https://0x7f.1/", "https://0177.0.0.1/", "https://127.1/",
-        "https://api.example.com./v1", "https://a_b.com", "https://-a.com", "https://a..com", "https://b\u00fccher.com", "https://a.c0m", "https://" + "a." * 127 + "com")],
+        "https://api.example.com./v1", "https://a_b.com", "https://-a.com", "https://a..com", "https://b\u00fccher.com", "https://api.\u212aompany.com", "https://a.c0m", "https://" + "a." * 127 + "com")],
     *[(f"https://api.example.com:{p}/", "port 443") for p in (0, 1, 22, 25, 80, 444, 1023, 65536, 99999)],
     *[(f"https://api.example.com/{p}", "without dots") for p in ("../a", "a/./b", "a/..")]])
 def test_any_other_address_is_refused(typed, why):
@@ -331,6 +332,19 @@ def test_within():
     assert len(began) == 2  # those that don't end keep the others from starting
     over.set()
     assert outside_service.within(2, lambda: 6, slots) == 6
+
+
+def test_within_when_no_thread_can_start(monkeypatch):
+    slots = threading.BoundedSemaphore(1)
+
+    def start(self):
+        raise RuntimeError("can't start new thread")
+    with monkeypatch.context() as m:
+        m.setattr(threading.Thread, "start", start)
+        for _ in range(3):
+            with pytest.raises(RuntimeError, match="can't start"):
+                outside_service.within(0.05, lambda: 5, slots)
+    assert outside_service.within(1, lambda: 5, slots) == 5
 
 
 def test_the_last_word_is_asked_for_when_the_connection_is_there(service):

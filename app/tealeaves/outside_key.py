@@ -48,11 +48,12 @@ ELSEWHERE = " elsewhere"  # in the record: such a name that goes somewhere else 
 LOUD = "the model gateway doesn't say that it keeps a key out of its log"
 TARGET = "outside_target"        # in app state: the mark that the OKs of now were given for
 UNREAD = "outside_key_unread"    # in app state: whether the worker can't read the key that is kept
-MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}")
-SERVICES_MODEL = re.compile(r"[A-Za-z0-9@][A-Za-z0-9._:/@+-]{0,99}")
-KEY = re.compile(r"[!-~]{16,400}")
-# No model's name has so many letters and digits without a - . _ / or : between them: 24, or 20 with a digit in it
-LONG_RUN = re.compile(r"[A-Za-z0-9]{24}|(?=[A-Za-z]*[0-9])[A-Za-z0-9]{20}")
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}", re.ASCII)
+SERVICES_MODEL = re.compile(r"[A-Za-z0-9@][A-Za-z0-9._:/@+-]{0,99}", re.ASCII)
+KEY = re.compile(r"[!-~]{16,400}", re.ASCII)
+# Hardly any model's name has so many letters and digits without a - . _ / or : between them: 24, or 20 with a digit in it. One that has
+# is taken when a key is entered under Key too (save)
+LONG_RUN = re.compile(r"[A-Za-z0-9]{24}|(?=[A-Za-z]*[0-9])[A-Za-z0-9]{20}", re.ASCII)
 PART = 8  # so many characters of a key in a row count as a part of it
 
 
@@ -179,7 +180,10 @@ def save(conn, c: cfg.Config, provider: str, model: str, key: str, address: str 
         raise Invalid("That isn't the name of a model. It has letters, digits, dots and dashes only."
                       if provider != SERVICE else "Enter the model's name, as the service writes it.")
     if looks_like_a_key(model):
-        raise Invalid("That looks like a key. Enter the model's name there.")
+        if model.lower().startswith("sk-") or key and (key in model or model in key):
+            raise Invalid("That looks like a key. Enter the model's name there.")
+        if not key:
+            raise Invalid("That looks like a key. If it is the model's name, enter the key too.")
     if env_has(conn, c):
         raise Invalid("The server's environment sets the outside model, so no key is used from here.")
     to = None
@@ -370,14 +374,19 @@ def _pieces(key: str) -> set[str]:
 
 def without(text: str, key: str | None, pieces: set[str] | None = None) -> str:
     """An answer's text without the key: as it is, url-encoded, or any part of it of PART characters or more. pieces: _pieces(key)."""
-    if not key or not text:
+    if not key or len(text) < PART:
         return text
-    hit = bytearray(len(text))
-    for piece in pieces or _pieces(key):
-        at = -1
-        while (at := text.find(piece, at + 1)) >= 0:
-            hit[at:at + PART] = b"\1" * PART
-    return re.sub("\0+", "[key]", "".join("\0" if h else ch for ch, h in zip(text, hit))) if any(hit) else text
+    pieces = pieces or _pieces(key)
+    # One look at each place, however many pieces there are: an answer can have millions of places
+    found = [at for at in range(len(text) - PART + 1) if text[at:at + PART] in pieces]
+    if not found:
+        return text
+    out, end = [], 0
+    for at in found:
+        if at > end or not out:
+            out += text[end:at], "[key]"
+        end = at + PART
+    return "".join(out) + text[end:]
 
 
 def without_in(data, key: str | None):
@@ -393,7 +402,7 @@ def without_in(data, key: str | None):
             return [clean(v) for v in x]
         if isinstance(x, str):
             return without(x, key, pieces)
-        return x if without(str(x), key, pieces) == str(x) else "[key]"
+        return x if without(said := str(x), key, pieces) == said else "[key]"
     return clean(data)
 
 

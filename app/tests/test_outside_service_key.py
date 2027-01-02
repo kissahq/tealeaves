@@ -309,19 +309,25 @@ def test_a_change_while_it_connects_stops_it(here, service, monkeypatch, when, c
     assert done and service.asked == [] and outbound.month_tokens(here) == 0
 
 
-def test_a_question_that_is_deleted_while_it_connects(here, service, monkeypatch):
+@pytest.mark.parametrize("when", ["look-up", "connection", "handshake"])
+def test_a_question_that_is_deleted_while_it_connects(here, service, monkeypatch, when):
     join(here)
     approved(here)
-    there, real = [True], outside_service._connect
+    there = [True]
+    name = "_look_up" if when == "look-up" else "_connect"
+    real = getattr(outside_service, name)
 
-    def connect(*args):
+    def deleted(*args):
         there.clear()
         return real(*args)
-    monkeypatch.setattr(outside_service, "_connect", connect)
+    if when == "handshake":
+        service.tls.sni_callback = lambda *args: there.clear()
+    else:
+        monkeypatch.setattr(outside_service, name, deleted)
     c = cfg.Config.load(here)
     with pytest.raises(outbound.SourceGone):
         outbound.send_to_outside(here, c, LLM(c, here), _job(here), "session_summary", made(here), MESSAGES, SCHEMA, [], wanted=lambda: bool(there))
-    assert service.asked == []
+    assert not there and service.asked == []
 
 
 # ---------------------------------------------------------------- the budget
@@ -430,6 +436,15 @@ def test_a_wrong_answer_goes_back_without_the_key(here, service):
     assert service.asked[1][1]["messages"][-2]["content"] == "no json: [key]"
 
 
+def test_a_key_is_taken_out_of_a_huge_answer_quickly():
+    key = "".join(f"{n:03d}x-" for n in range(80))
+    assert len(key) == 400
+    for filler in ([1] * 1_800_000, ["abcdefgh"] * 250_000, ["ab cd " * 600_000]):
+        data, t0 = {"summary": key[:12], "x": filler}, time.monotonic()
+        assert outside_key.without_in(data, key) == {"summary": "[key]", "x": filler}
+        assert time.monotonic() - t0 < 8  # some 1 s here
+
+
 def test_a_key_that_is_a_number_is_taken_out_too():
     assert outside_key.without_in({"a": 1234567890123456, "b": 1.5, "c": None, "d": True}, "1234567890123456") == {"a": "[key]", "b": 1.5, "c": None, "d": True}
 
@@ -498,12 +513,26 @@ def test_what_was_typed_is_in_no_web_address(here, service):
 @pytest.mark.parametrize("key_like", ["sk-x", "gsk-like-invented-KEY-00001111222233334444", "a1" * 10, "abcdefghij" * 3])
 def test_a_models_name_that_looks_like_a_key_is_refused_and_not_shown_again(here, service, key_like):
     a = admin(app_of())
-    for data in (typed(theirs=key_like), form("openai:other", KEY2, name=key_like), typed(address=f"{AT}/{key_like}", password="no")):
+    for data in (typed(theirs=key_like, key=""), form("openai:other", "", name=key_like), typed(address=f"{AT}/{key_like}", password="no")):
         r = a.post(PAGE, data=data)
         assert r.status_code == 400 and key_like not in unescape(r.text)
         assert "address" in data and key_like in data["address"] or "That looks like a key" in r.text
     here.rollback()
     assert outside_key.kept(here) is None
+
+
+def test_a_models_name_without_separators_is_taken_together_with_a_key(here, service):
+    a, name = admin(app_of()), "gpt4ominideployment2024eastus"
+    r = a.post(PAGE, data=typed(theirs=name, key=""))
+    assert r.status_code == 400 and "If it is the model's name, enter the key too." in unescape(r.text)
+    for key in ("too-short", name, name + "-more", name[:-4]):  # no key, and the same in both fields
+        assert a.post(PAGE, data=typed(theirs=name, key=key)).status_code == 400, key
+    assert "Enter the model's name there" in unescape(a.post(PAGE, data=typed(theirs="sk-invented")).text)  # with a key too
+    here.rollback()
+    assert outside_key.kept(here) is None
+    assert a.post(PAGE, data=typed(theirs=name)).status_code == 303
+    here.rollback()
+    assert outside_key.kept(here)["model"] == name and outside_key.read(here) == MINE
 
 
 def test_real_names_of_models_dont_look_like_keys():

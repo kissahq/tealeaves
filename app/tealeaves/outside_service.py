@@ -29,8 +29,8 @@ MOST_BYTES = 4_000_000    # of an answer
 MOST_OF_AN_ERROR = 65_536  # which is read for its kind alone
 PATH = "/chat/completions"
 
-ADDRESS = re.compile(r"(https?)://([^/?#@\\:\[\]\s]+|\[[0-9A-Fa-f:.]+\])(?::([0-9]{1,5}))?((?:/[A-Za-z0-9._~-]+)*)/?", re.I)
-LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+ADDRESS = re.compile(r"(https?)://([^/?#@\\:\[\]\s]+|\[[0-9A-Fa-f:.]+\])(?::([0-9]{1,5}))?((?:/[A-Za-z0-9._~-]+)*)/?", re.I | re.ASCII)  # ASCII: without it, \u017f is an s under re.I
+LABEL = re.compile(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
 # Ends of names that are for a network of one's own, or for nothing: no public service has one
 NOT_PUBLIC = ("local", "localhost", "localdomain", "internal", "intranet", "private", "corp", "home", "lan", "arpa", "test", "example",
               "invalid", "onion", "alt")
@@ -90,7 +90,7 @@ def parse(typed: str) -> Address:
         raise BadAddress(HOME)
     if m[1].lower() != "https":
         raise BadAddress(plainly)
-    if len(labels) < 2 or len(host) > 253 or not all(map(LABEL.fullmatch, labels)) or not re.fullmatch(r"[a-z]{2,}|xn--[a-z0-9-]+", labels[-1]):
+    if not m[2].isascii() or len(labels) < 2 or len(host) > 253 or not all(map(LABEL.fullmatch, labels)) or not re.fullmatch(r"[a-z]{2,}|xn--[a-z0-9-]+", labels[-1]):
         raise BadAddress("Enter the service's name, such as api.example.com. An address in numbers can't be used.")
     if port != 443 and not 1024 <= port <= 65535:
         raise BadAddress("Use port 443, or one from 1024 on.")
@@ -136,7 +136,11 @@ def within(seconds: float, do: Callable, slots: threading.BoundedSemaphore):
         finally:
             slots.release()
     asks = threading.Thread(target=run, daemon=True)
-    asks.start()
+    try:
+        asks.start()
+    except BaseException:  # no thread to be had, so run() never gives it back
+        slots.release()
+        raise
     asks.join(max(until - time.monotonic(), 0))
     if not got:
         raise TimeoutError
