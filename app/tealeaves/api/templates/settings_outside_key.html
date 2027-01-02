@@ -16,7 +16,7 @@
 {% endfor %}
 <p><label for="name">Name of the other model</label><br><input type="text" id="name" name="name" value="{{ other }}" maxlength="100" autocapitalize="off" spellcheck="false"{{ off('model', 'demo-key') }}></p>
 <fieldset><legend>Another service</legend>
-<label><input type="radio" name="choice" value="service:{{ OTHER }}"{{ ' checked' if chosen == 'service:' ~ OTHER }}{{ off('model', 'demo-key') }}> One that speaks the OpenAI API</label>
+<label><input type="radio" name="choice" value="service:{{ OTHER }}"{{ ' checked' if chosen == 'service:' ~ OTHER }}{{ off('model', 'demo-key') }}> One that speaks the {{ providers.openai.name }} API</label>
 <p><label for="address">Address</label><br><input type="text" inputmode="url" id="address" name="address" value="{{ address }}" maxlength="300" placeholder="https://api.example.com/v1" autocapitalize="off" spellcheck="false"{{ off('model', 'demo-key') }}></p>
 <p><label for="theirs">Name of the model</label><br><input type="text" id="theirs" name="theirs" value="{{ theirs }}" maxlength="100" autocapitalize="off" spellcheck="false"{{ off('model', 'demo-key') }}></p>
 </fieldset>
