@@ -733,6 +733,11 @@ class Found:
     fitting: int | None  # how many have the words, None when not all were looked at
 
 
+def has_word(typed: str) -> bool:
+    """Whether there is something to look for in what was typed. That rests on nothing else."""
+    return bool(search_index.runs(an.TOKEN_RE.sub(" ", typed)))
+
+
 def find(conn, c: Config, typed: str, person_id: int | None) -> Found:
     """Search the texts. Preparing when they don't fit what is known now: that is asked before typed is looked at. person_id: only what was
     said with them. Raises what search.find does."""

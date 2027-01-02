@@ -43,13 +43,13 @@ from starlette.routing import Mount, Route
 
 from .. import check_jobs, check_status, search as words_search
 from .. import config as cfg
-from .. import app_index, app_messages, db, eligible, embedding, logs, search_index
+from .. import app_index, app_messages, db, eligible, embedding, logs
 from ..analysis import llm_jobs
 from ..analysis.sessions import SUMMARY_READ
 from ..chats import hold_people
 from ..api import guard
 from ..privacy import gate, level, outbound
-from ..privacy.anonymiser import TOKEN_RE, Anonymiser, ExtraCheckNotRun, ForgottenUnknown, Keyring
+from ..privacy.anonymiser import Anonymiser, ExtraCheckNotRun, ForgottenUnknown, Keyring
 from . import tokens
 
 log = logging.getLogger(__name__)
@@ -1094,7 +1094,7 @@ def search_messages(query: str, person: str = "all", cursor: str = "") -> dict:
         except ForgottenUnknown as e:
             raise Refused(str(e)) from None
         typed = _typed(query)
-        if not search_index.runs(TOKEN_RE.sub(" ", typed)):
+        if not app_messages.has_word(typed):
             raise Refused(NO_WORD)
         asked = _Asked(caller, typed, pid, Keyring.load().hmac_key)
         asked.turn_to(cursor)

@@ -228,7 +228,7 @@ def test_found_or_not_an_app_is_told_the_same_before_anything_is_searched(apps, 
     assert len(later) == 6
     assert sorted(b["total"] for _, b in waiting(apps)) == [0, 0, 1, 1, 1, 1]
     assert {told(apps, q) for q in ("4821", "9377")} == {server.WAITS}   # still, now that both wait on the page
-    assert not apps.conn.execute("SELECT count(*) FROM outbound_log").fetchone()[0] and "9377" not in str(apps.conn.execute("SELECT payload FROM outbound_pending").fetchall())
+    assert not apps.conn.execute("SELECT count(*) FROM outbound_log").fetchone()[0] and "zeppelin" not in str(apps.conn.execute("SELECT payload FROM outbound_pending").fetchall())
 
 
 def test_a_cursor_says_nothing(apps):
