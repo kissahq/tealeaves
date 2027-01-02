@@ -739,6 +739,7 @@ def test_deploy_settings_are_read_only(app, conn, provider, deploy):
     provider.secret, provider.groups = "", ["readers"]
     oidc_sign_in(app, provider)
     page = a.get("/settings/signin").text
+    assert "Whoever gets in can read all your chats." in page
     assert "User, reads only" in page and "(from groups)" in page and "Change its groups in the sign-in provider" in page
     conn.rollback()
     acc = conn.execute("SELECT id FROM accounts WHERE provider = 'oidc'").fetchone()[0]
