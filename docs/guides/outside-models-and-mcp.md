@@ -124,7 +124,7 @@ a call came from. An address of Tailscale or another VPN counts as outside here,
     people that you keep out.
 - **Names:** on the privacy levels Careful and My own decision they are stand-ins, as in every answer, and a typed name finds nothing because of it.
     On [As written](../reference/how-names-are-replaced.md#as-written) the messages go as they are, and a name finds who is called so.
-- **Your OK:** each answer waits on Requests first, where you see it as it would go. The app asks the same again once you approved it. You can
+- **Your OK:** each answer waits on Requests first, where you see it as it would go and which token asked. The app asks the same again once you approved it. You can
     let them go without asking for 30 days, for your own network and for outside apart.
 - **The words, not the meaning:** other forms of a word and small misspellings are found, `film` doesn't find "movie".
 - **Before the first search** tealeaves prepares the messages. On Careful your own model reads each one, the newest first, which can take

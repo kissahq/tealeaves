@@ -59,26 +59,27 @@ def _texts(body) -> list[tuple[str, str]]:
     return [(heading, body[key]) for key, heading in TEXTS.items()]
 
 
-def _goes_to(job_type: str, dest: str, outside: str) -> str:
-    """outside: what the page calls the outside model."""
+def _goes_to(job_type: str, dest: str, outside: str, token: str | None = None) -> str:
+    """outside: what the page calls the outside model. token: the name of the one that asked, where that is known."""
     if job_type in outbound.MESSAGES.values():
-        return "a connected app"
+        return f"{token}, a connected app" if token else "a connected app"
     return "the reviewing model, through a connected app" if dest == "mcp" else "the reviewing model" if job_type in cfg.CHECK_JOB_TYPES else outside
 
 
 def _waiting(conn, tz, pid: int | None = None, limit: int = 1, offset: int = 0) -> list[dict]:
     """Some of the requests waiting for your OK, the oldest first, or just the one with this id."""
     rows = conn.execute(
-        """SELECT id, job_type, destination, payload, replacements, created_at, level, target FROM outbound_pending
+        """SELECT id, job_type, destination, payload, replacements, created_at, level, target,
+                  (SELECT name FROM mcp_tokens t WHERE t.id = token_id) FROM outbound_pending
            WHERE status = 'pending' AND (%s::bigint IS NULL OR id = %s) ORDER BY id LIMIT %s OFFSET %s""",
         (pid, pid, limit, offset)).fetchall()
     out = []
     now = outside_key.target(conn, cfg.Config.load(conn)) if rows else None
-    for pid, job_type, dest, payload, reps, created, on, made in rows:
+    for pid, job_type, dest, payload, reps, created, on, made, token in rows:
         body = payload.get("body", payload) if isinstance(payload, dict) else payload
         holds = payload.get("holds") if isinstance(payload, dict) else None
         out.append({"id": pid, "kind": job_type, "title": outbound.purpose_label(job_type), "what": outbound.counts(body, holds),
-                    "to": _goes_to(job_type, dest, outside_key.words(now.provider if outside_key.made_for(made, now) else "")),
+                    "to": _goes_to(job_type, dest, outside_key.words(now.provider if outside_key.made_for(made, now) else ""), token),
                     "messages": job_type in outbound.MESSAGES.values(),
                     "tokens": max(1, len(json.dumps(body, ensure_ascii=False, default=str)) // 4),
                     "level": _raised_name(on), "asked": created.astimezone(tz), "replacements": len(reps or []), "as_written": (on or 1) >= level.AS_WRITTEN, "body": body,

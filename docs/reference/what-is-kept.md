@@ -50,6 +50,7 @@ time as the app may read them: with stand-ins, or as written on that privacy lev
 them are an index of their words and a keyed hash of each name that was looked for. They go with the messages, in the same step: with Forget,
 Delete, keeping someone or a chat out, and an edit. Forget also takes every conversation in which the person was named. When no token may search messages any more, and when
 you go to or from As written, all of it is deleted at once. If something reads it at that moment, the worker deletes it right after, and no search reads it in between.
+An answer that waits for your OK goes when its token is revoked or its answer to **Search your messages** changes.
 It is in no nightly backup, and the dashboards' role can't read it. What an app searched for isn't kept: the list of calls says only how long it was.
 
 ## The index by meaning

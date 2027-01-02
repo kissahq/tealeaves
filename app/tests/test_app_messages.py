@@ -829,7 +829,7 @@ def test_requests_shows_the_answer_and_where_it_goes(apps, page):
     rid, = apps.conn.execute("SELECT id FROM outbound_pending").fetchone()
     apps.conn.commit()
     text = flat(page.get(f"/requests/waiting/{rid}").text)
-    assert "my soup" in text and "a connected app" in text and "reviewing" not in text and "have stand-ins" in text
+    assert "my soup" in text and "sent to app own, a connected app, once" in text and "reviewing" not in text and "have stand-ins" in text
     assert "when it asks the same again" in flat(page.post(f"/requests/waiting/{rid}", data={"action": "approve", "kind": "1"}).text) or True
     assert said(apps.ask("soup")) == ["my soup"]
     text = flat(page.get("/requests").text)
@@ -991,6 +991,34 @@ def test_without_its_model_the_job_ends_and_nothing_is_kept_of_it(apps, monkeypa
     monkeypatch.setattr(am.Reader, "pseudonymise", fails)
     assert am.work(apps.conn, apps.c, Model(), with_model=True) is False
     assert not apps.texts()
+
+
+def test_an_answer_names_the_token_that_asked_and_waits_for_it_alone(apps, page):
+    apps.talk(apps.with_ben, "soup")
+    first = apps.token
+    apps.make("own")
+    with_own = apps.token
+    other, _ = tokens.create(apps.conn, "tablet", ["list_people"], message_search="own")
+    apps.ready()
+    for token in (first, with_own, other):
+        with pytest.raises(server.Refused, match="waits"):
+            apps.ask("soup", token=token)
+    text = flat(page.get("/requests").text)
+    for name in ("app outside", "app own", "tablet"):
+        assert f"To {name}, a connected app." in text
+    apps.conn.execute("UPDATE outbound_pending SET status = 'approved' WHERE token_id = %s", (with_own,))
+    apps.conn.commit()
+    assert said(apps.ask("soup", token=with_own)) == ["soup"]
+    with pytest.raises(server.Refused, match="waits"):   # the OK was for the other one
+        apps.ask("soup", token=other)
+    left = lambda: [t for t, in apps.conn.execute("SELECT token_id FROM outbound_pending ORDER BY token_id")]  # noqa: E731
+    tokens.set_message_search(apps.conn, other, "own")   # nothing new
+    assert left() == [first, with_own, other]
+    tokens.set_message_search(apps.conn, other, "outside")
+    assert left() == [first, with_own]
+    tokens.set_message_search(apps.conn, with_own, "off")
+    tokens.revoke(apps.conn, first)
+    assert left() == []
 
 
 def test_what_another_payload_holds_is_said_as_before():

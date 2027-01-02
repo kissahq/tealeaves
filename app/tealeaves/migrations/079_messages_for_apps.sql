@@ -7,6 +7,9 @@
 -- else counts as off.
 ALTER TABLE mcp_tokens ADD COLUMN message_search text NOT NULL DEFAULT 'off';
 
+-- Which token asked for an answer that waits for your OK. Empty for what no token's search asked for.
+ALTER TABLE outbound_pending ADD COLUMN token_id bigint REFERENCES mcp_tokens (id) ON DELETE SET NULL;
+
 -- The messages of one conversation as an app may read them. A row goes with the note that the conversation is in the index of your own
 -- search: the triggers of 065 delete that, in the same transaction, when a message in it is edited or deleted, when the chat or someone
 -- in it is kept out, and when it is grouped anew.

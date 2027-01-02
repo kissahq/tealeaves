@@ -634,7 +634,8 @@ def _app_search(where: str | None) -> None:
             {"from": "Person_001", "text": "my dentist is on Place_004, shall I ask for a slot for you too?"}, {"from": "Self", "text": "yes please, any morning"}]}],
             "total": 1, "next_cursor": None, "searched": {"conversations": 412, "of": 1236, "since": {"days_ago": 190}},
             "notes": "Messages have stand-ins for the names that tealeaves finds."}
-        conn.execute("""INSERT INTO outbound_pending (job_type, destination, payload, replacements, created_at) VALUES (%s, 'mcp', %s, '[]', now() - interval '5 minutes')""",
+        conn.execute("""INSERT INTO outbound_pending (job_type, destination, payload, replacements, created_at, token_id)
+                        SELECT %s, 'mcp', %s, '[]', now() - interval '5 minutes', id FROM mcp_tokens WHERE name = 'phone'""",
                      (f"messages_{where}", Jsonb({"hash": "demo-messages", "body": body})))
         conn.execute("""INSERT INTO outbound_log (at, destination, purpose, payload_hash, token_count, approved_by, what, size_bytes, token_id)
                         SELECT now() - interval '1 hour', 'mcp', %(p)s, 'demo-messages', 180, 'mcp_token', %(w)s, 720, id FROM mcp_tokens WHERE name = 'phone'""",

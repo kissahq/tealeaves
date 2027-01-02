@@ -592,22 +592,24 @@ def lock_sources(conn, session_ids) -> bool:
 
 
 def hold_for_mcp(conn, c: cfg.Config, job_type: str, clean: CleanPayload | AsWritten, check_item_id: int | None = None,
-                 person_ids=(), session_ids=(), same: str | None = None, most: int | None = None) -> str:
+                 person_ids=(), session_ids=(), same: str | None = None, most: int | None = None, token_id: int | None = None) -> str:
     """Whether an MCP item that carries conversation text may go: "go", "held" (it waits for your approval on
     the Requests page, which it is put on now), "rejected" (you declined it) or "gone" (its check item or a conversation
     it was made from was deleted, by Forget perhaps, before it could be held). The same approval as the outside route: approving the kind lasts
     APPROVAL_DAYS; with "Ask about every request", every item waits. The held row names what it was made from (the
     check item, its people and conversation), so Forget and deleting a chat delete it (purge_previews, #275).
     same: what an approval of this one holds for, where something in it changes by itself, as how many days ago it was; its hash
-    otherwise. most: "full" when so many of the kind wait already."""
+    otherwise. most: "full" when so many of the kind wait already. token_id: the token that asked, which the page names and the approval
+    of this one is for."""
     if not _minted(clean) or isinstance(clean, AsWritten) and job_type not in MESSAGES.values():
         raise NotAllowed("only a pseudonymised payload can be served over MCP, but for messages on the level As written")
     if not _made_for_leaving(clean, "apps"):
         raise NotAllowed("this item didn't get every check that the measurement counts")
     on = level.fits(conn, clean, "apps")
     row = conn.execute(
-        """SELECT status FROM outbound_pending WHERE job_id IS NULL AND job_type = %s AND payload->>'hash' = %s
-             AND (status <> 'approved_by_type' OR coalesce(level, 1) = %s) ORDER BY id DESC LIMIT 1""", (job_type, same or clean.hash(), on)).fetchone()
+        """SELECT status FROM outbound_pending WHERE job_id IS NULL AND job_type = %s AND payload->>'hash' = %s AND token_id IS NOT DISTINCT FROM %s
+             AND (status <> 'approved_by_type' OR coalesce(level, 1) = %s) ORDER BY id DESC LIMIT 1""",
+        (job_type, same or clean.hash(), token_id, on)).fetchone()
     if row and row[0] == "rejected":
         return "rejected"
     if row and row[0] in ("approved", "approved_by_type"):
@@ -628,11 +630,16 @@ def hold_for_mcp(conn, c: cfg.Config, job_type: str, clean: CleanPayload | AsWri
             return "gone"
         conn.execute(
             """INSERT INTO outbound_pending (job_id, job_type, destination, payload, replacements, check_item_id,
-                                             person_ids, session_ids, level)
-               VALUES (NULL, %s, 'mcp', %s, %s, %s, %s, %s, %s)""",
+                                             person_ids, session_ids, level, token_id)
+               VALUES (NULL, %s, 'mcp', %s, %s, %s, %s, %s, %s, %s)""",
             (job_type, Jsonb({"hash": same or clean.hash(), "body": clean.payload}), Jsonb(clean.replacements), check_item_id,
-             [int(p) for p in person_ids or ()], [int(x) for x in session_ids or ()], on))
+             [int(p) for p in person_ids or ()], [int(x) for x in session_ids or ()], on, token_id))
     return "held"
+
+
+def drop_answers(conn, token_id: int) -> None:
+    """Delete the answers of a token that can't go any more: it was revoked, or may search for another kind of model or not at all."""
+    conn.execute("DELETE FROM outbound_pending WHERE token_id = %s AND job_type = ANY(%s)", (token_id, [*MESSAGES.values()]))
 
 
 # A row o of outbound_pending that purge_previews deletes

@@ -1154,7 +1154,7 @@ def _approved(conn, c, caller, clean, people: set[int], sessions: list[int]) -> 
     same = json.dumps([[{k: v for k, v in x.items() if k not in ("days_ago", "date")} for x in clean.payload["conversations"]],
                        clean.payload.get("names"), type(clean).__name__], ensure_ascii=False, sort_keys=True, default=str)
     held = outbound.hold_for_mcp(conn, c, outbound.MESSAGES[clean.purpose], clean, person_ids=sorted(people | named), session_ids=sessions,
-                                 same=hashlib.sha256(same.encode()).hexdigest(), most=outbound.MOST_WAITING)
+                                 same=hashlib.sha256(same.encode()).hexdigest(), most=outbound.MOST_WAITING, token_id=caller.id)
     if held == "go":
         return
     conn.commit()
