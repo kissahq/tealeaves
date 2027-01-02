@@ -14,6 +14,7 @@ import time
 
 import httpx
 import jsonschema
+import psycopg
 
 from . import config as cfg
 from . import model_errors
@@ -143,7 +144,7 @@ def _too_long(status: int, text: str) -> str | None:
     """What to say when the answer is that the prompt doesn't fit, else None. Only numbers are taken from the answer."""
     if status not in (400, 413, 500) or not any(w in text.lower() for w in model_errors.TOO_LONG):
         return None
-    prompt, window = (re.search(rf"{name}\W+(\d+)", text) for name in ("n_prompt_tokens", "n_ctx"))
+    prompt, window = (re.search(rf"{name}\W+(\d{{1,9}})(?!\d)", text) for name in ("n_prompt_tokens", "n_ctx"))
     if status == 500 and not (prompt and window and int(prompt[1]) >= int(window[1])) \
             and "contextwindowexceeded" not in text.lower():
         return None  # it may have run out of room while it answered, as with several answers at once: worth another try
@@ -151,6 +152,8 @@ def _too_long(status: int, text: str) -> str | None:
     return f"the prompt is longer than the model's window{sizes}, so the model server refused it"
 
 
+NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)  # the errors before anything went out
+SENT_BACK = 20_000  # the longest wrong answer that goes back to an outside model with the second question
 DEFAULT_CONTEXT_TOKENS = 16_384
 OUTSIDE_CONTEXT_TOKENS = 200_000
 # Pieces that are a token each in the estimate: up to three small letters, a capital with up to two after it at the start of
@@ -179,6 +182,10 @@ def estimate_tokens(text: str) -> int:
     return len(_PIECES.findall(text)) + len(_MORE_PIECES.findall(text))
 
 
+def _estimate(messages: list[dict]) -> int:
+    return sum(estimate_tokens(str(m.get("content") or "")) for m in messages)
+
+
 def busy(requests: list[tuple[float, float]]) -> float:
     """The seconds in which at least one of these requests ran: what a model took, without the waits before its requests."""
     took, until = 0.0, float("-inf")
@@ -204,6 +211,7 @@ class LLM:
         self.embed_alias = embed_alias(c)
         self.answered: set[str] = set()  # the gateway's names for the models that gave an answer, or whose server did
         self.requests: list[tuple[float, float]] = []  # when each chat request began and ended (busy)
+        self.unanswered = 0  # tokens that went to an outside model in the last chat() and came back with no answer
         self.run_id: int | None = None  # the analysis run the calls belong to; the worker sets it (#86)
         # sampling and server settings (#82); see llm in config.DEFAULTS
         self.temperature = _number(c.get("llm.temperature"), 0.2)
@@ -560,6 +568,7 @@ class LLM:
             body["cache_prompt"] = True
         if local and self.thinking_off:
             body["chat_template_kwargs"] = {"enable_thinking": False}
+        self.unanswered, tokens = 0, _estimate(messages) if gate else 0
         tries = 1 if gate and gate.once else 3
         if gate:  # no second try by the gateway: the door is asked before each one, and it counts them
             body["num_retries"] = 0
@@ -580,13 +589,18 @@ class LLM:
                 finally:
                     self.requests.append((t0, time.monotonic()))
             except httpx.ReadTimeout as e:  # asked once: another wait as long would hold up the jobs behind this one
+                self.unanswered += tokens
                 raise self._no_answer(e, alias, local) from e
             except httpx.HTTPError as e:
+                if not isinstance(e, NOT_SENT):
+                    self.unanswered += tokens
                 if attempt == tries - 1:
                     raise ModelServerDown(f"the model gateway isn't answering: {type(e).__name__}", gateway=True) from e
                 time.sleep(5 * (attempt + 1))
                 continue
             said = outside_key.without(r.text, gate.key) if gate else r.text
+            if r.status_code != 200:
+                self.unanswered += tokens
             if why := _too_long(r.status_code, said):
                 raise PromptTooLong(why, status=r.status_code)
             if local:
@@ -600,12 +614,15 @@ class LLM:
                 if local and model_errors.unreachable(r.status_code, r.text):
                     raise ModelServerDown(model_errors.words(r.status_code, r.text), alias=alias)
                 raise LLMError(model_errors.words(r.status_code, said), status=r.status_code)
-            return self._read_answer(said, alias)
+            return self._read_answer(said, alias, {"prompt_tokens": tokens} if gate else None, gate.key if gate else None)
         raise LLMError("LiteLLM failed after retries")
 
-    def _read_answer(self, said: str, alias: str, least: dict[str, int] | None = None) -> tuple[str, dict]:
-        """The text and the tokens of an answer. least: what to count where the answer doesn't say."""
-        self.last_usage = least
+    def _read_answer(self, said: str, alias: str, asked: dict[str, int] | None = None, key: str | None = None) -> tuple[str, dict]:
+        """The text and the tokens of an answer. asked: for an outside model, what to count for the question where the answer doesn't
+        say, as the month's budget has to hold all the same. key: what may not be in the text."""
+        from . import outside_key
+
+        self.last_usage = least = asked and {**asked, "completion_tokens": estimate_tokens(said)}
         try:
             data = json.loads(said)
             counted = {k: n for k, n in _tokens(data).items() if n or not least}
@@ -614,6 +631,7 @@ class LLM:
             text, finish = choice["message"]["content"] or "", choice.get("finish_reason")
             if not isinstance(text, str):
                 raise TypeError
+            text = outside_key.without(text, key)
         except ODD:
             raise OddAnswer(model_errors.MODEL + model_errors.ODD_ANSWER) from None
         self.answered.add(alias)
@@ -623,22 +641,35 @@ class LLM:
     def _ask_service(self, gate, asked: dict) -> tuple[str, dict]:
         """One try at another service's own address, with what the door gave for it. Of an error only its kind and status are kept."""
         from . import outside_key, outside_service
+        from .privacy import outbound
 
+        made_for = (gate.alias, gate.key, gate.address)
+
+        def still() -> None:
+            gate.still()
+            if (gate.alias, gate.key, gate.address) != made_for:
+                raise outbound.GateShut("waits for a moment: the outside model was changed while this was made ready")
         body = {k: asked[k] for k in ("messages", "temperature", "max_tokens", "response_format") if k in asked}
         t0 = time.monotonic()
         try:
-            r = outside_service.ask(gate.address, gate.key, {"model": gate.alias.removeprefix(outside_key.DIRECT), **body}, self.timeout)
+            r = outside_service.ask(gate.address, gate.key, {"model": outside_key.services_model(gate.alias), **body}, self.timeout, still)
         except outside_service.Failed as e:
+            self.unanswered += _estimate(body["messages"]) if e.sent else 0
             raise (ModelTooSlow if e.slow else ServiceFailed)(str(e)) from e
         finally:
             self.requests.append((t0, time.monotonic()))
         if r.status != 200:
+            self.unanswered += _estimate(body["messages"])
             if _too_long(r.status, r.text):
                 raise PromptTooLong("the prompt is longer than the model's window, so the service refused it", status=r.status)
-            raise ServiceFailed(model_errors.words(r.status, r.text).replace("gateway", "service"), status=r.status)
-        said = outside_key.without(r.text, gate.key)
-        # Not every service counts, and the month's budget has to hold all the same
-        return self._read_answer(said, gate.alias, least={"prompt_tokens": len(json.dumps(body["messages"])) // 3, "completion_tokens": len(said) // 3})
+            raise ServiceFailed(model_errors.words(r.status, r.text, service=True), status=r.status)
+        return self._read_answer(outside_key.without(r.text, gate.key), gate.alias, {"prompt_tokens": _estimate(body["messages"])}, gate.key)
+
+    def _count_unanswered(self, alias: str, job_type: str) -> None:
+        """What went to an outside model and came back with no answer: it can have been read, so the month's budget counts the question."""
+        if self.unanswered:
+            self._usage("outside", alias, job_type, {"prompt_tokens": self.unanswered}, False)
+            self.unanswered = 0
 
     def complete_json(self, job_type: str, messages: list[dict], schema: dict, route: str = "local",
                       gate: object | None = None, max_tokens: int | None = None, with_names: bool = True) -> dict:
@@ -647,6 +678,7 @@ class LLM:
         the context. A wrong answer is retried with the error; one that was cut off isn't sent back, since it
         and the prompt may not fit together: the prompt is asked again with a note to answer briefly.
         with_names: as for chat(). The outside route has its own guard, the gate object."""
+        from . import outside_key
         from .analysis.budget import ANSWER_TOKENS, DEFAULT_ANSWER
         from .privacy import outbound
 
@@ -663,11 +695,19 @@ class LLM:
         for attempt in range(1 if route == "outside" and gate.once else 2):  # validate, retry once with the error
             before = len(self.requests)
             if attempt and route == "outside":
+                gate.room(_estimate(msgs))
                 gate.still()
                 alias = gate.alias or self.outside_alias
             try:
-                text, usage = self.chat(alias, msgs, schema=schema, max_tokens=cap, with_names=with_names, gate=gate if route == "outside" else None,
-                                        temperature=self.rating_temperature if job_type in RATING_JOBS else None)
+                try:
+                    text, usage = self.chat(alias, msgs, schema=schema, max_tokens=cap, with_names=with_names, gate=gate if route == "outside" else None,
+                                            temperature=self.rating_temperature if job_type in RATING_JOBS else None)
+                except psycopg.Error:  # nothing can be counted then
+                    raise
+                except Exception:
+                    self._count_unanswered(alias, job_type)
+                    raise
+                self._count_unanswered(alias, job_type)
             except PromptTooLong:
                 if attempt:  # the prompt fitted: only with the wrong answer added is it too long
                     break
@@ -679,6 +719,8 @@ class LLM:
             cut_off = getattr(self, "last_finish_reason", None) == "length"
             try:
                 data = json.loads(_strip_fences(text))
+                if route == "outside":
+                    data = outside_key.without_in(data, gate.key)
                 jsonschema.validate(data, schema)
                 self._usage(route, alias, job_type, usage, True, seconds)
                 return data
@@ -691,6 +733,8 @@ class LLM:
                         usage, getattr(self, "last_finish_reason", None))
                     msgs = _with_note(messages, f"Your last answer ran past {room} and was cut off. "
                                                 "Answer again, briefly, with only the JSON.")
+                elif route == "outside" and len(text) > SENT_BACK:
+                    msgs = _with_note(messages, f"Your last answer did not match the JSON schema ({str(e)[:300]}). Answer again, with only the JSON.")
                 else:
                     msgs = msgs + [{"role": "assistant", "content": text},
                                    {"role": "user", "content": f"That did not match the JSON schema ({str(e)[:300]}). "

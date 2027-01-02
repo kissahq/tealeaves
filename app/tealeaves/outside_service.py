@@ -38,7 +38,7 @@ HOME = "That is on your own network. Set up a model of your own with LLM_READER 
 
 # IPv6 that is public is in the first; the others are parts of it that aren't, or that have an IPv4 address inside
 GLOBAL6 = ipaddress.ip_network("2000::/3")
-NOT_GLOBAL6 = [ipaddress.ip_network(n) for n in ("2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20")]  # with Teredo, and 6to4. Newer versions of Python say so too
+NOT_GLOBAL6 = [ipaddress.ip_network(n) for n in ("2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20")]  # with Teredo, and 6to4
 # What Python doesn't count as private: the old 6to4 relays, and the address at which Azure's machines ask about themselves
 NOT_GLOBAL4 = [ipaddress.ip_network(n) for n in ("192.0.0.0/24", "192.88.99.0/24", "240.0.0.0/4", "168.63.129.16/32")]
 ISATAP = (0x00005efe, 0x02005efe)  # in the middle of an IPv6 address that has an IPv4 one at its end
@@ -49,11 +49,12 @@ class BadAddress(ValueError):
 
 
 class Failed(Exception):
-    """No answer to use came back. The message is in the app's own words, with nothing that the service wrote. slow: it took too long."""
+    """No answer to use came back. The message is in the app's own words, with nothing that the service wrote. slow: it took too long.
+    sent: whether the request had gone out by then."""
 
-    def __init__(self, message: str, slow: bool = False):
+    def __init__(self, message: str, slow: bool = False, sent: bool = False):
         super().__init__(message)
-        self.slow = slow
+        self.slow, self.sent = slow, sent
 
 
 @dataclass(frozen=True)
@@ -117,18 +118,26 @@ def is_public(address: str) -> bool:
         and int(ip) >> 32 & 0xFFFFFFFF not in ISATAP
 
 
-def within(seconds: float, do: Callable):
-    """What do() gives, or TimeoutError after so long in all. It can't be stopped then, so do() may only ask, and change nothing."""
-    got: list = []
+LOOK_UPS, GATEWAY = threading.BoundedSemaphore(4), threading.BoundedSemaphore(4)  # how many of a kind may be under way (within)
+
+
+def within(seconds: float, do: Callable, slots: threading.BoundedSemaphore):
+    """What do() gives, or TimeoutError after so long in all. It can't be stopped then, so do() may only ask, and change nothing. slots:
+    what it holds until it ends by itself, so that those that never do can't pile up."""
+    until, got = time.monotonic() + seconds, []
+    if not slots.acquire(timeout=seconds):
+        raise TimeoutError
 
     def run() -> None:
         try:
             got.append((do(), None))
         except BaseException as e:  # raised again in the thread that waits
             got.append((None, e))
+        finally:
+            slots.release()
     asks = threading.Thread(target=run, daemon=True)
     asks.start()
-    asks.join(seconds)
+    asks.join(max(until - time.monotonic(), 0))
     if not got:
         raise TimeoutError
     value, error = got[0]
@@ -145,7 +154,7 @@ def _look_up(host: str, port: int) -> list[str]:
 def checked(to: Address) -> list[str]:
     """The addresses that the name has now, looked up once. BadAddress unless every one of them is public."""
     try:
-        found = list(dict.fromkeys(within(LOOK_UP_SECONDS, lambda: _look_up(to.host, to.port))))
+        found = list(dict.fromkeys(within(LOOK_UP_SECONDS, lambda: _look_up(to.host, to.port), LOOK_UPS)))
     except (OSError, UnicodeError):  # a TimeoutError is an OSError
         found = []
     if not found:
@@ -242,8 +251,9 @@ def _open(to: Address, found: list[str]) -> ssl.SSLSocket:
     return s
 
 
-def ask(address: str, key: str, body: dict, seconds: float) -> Answer:
-    """One request, sent once. The text of an answer that isn't a 200 is only for its kind: it may not be shown or kept. Failed when
+def ask(address: str, key: str, body: dict, seconds: float, still: Callable[[], None]) -> Answer:
+    """One request, sent once. still: raises when it may not go any more. It is asked when the connection is there, as that can take
+    a while, and right before anything is sent. The text of an answer that isn't a 200 is only for its kind: it may not be shown or kept. Failed when
     nothing came that could be one. seconds: for the whole answer."""
     try:
         to = parse(address)
@@ -252,6 +262,11 @@ def ask(address: str, key: str, body: dict, seconds: float) -> Answer:
         raise Failed("nothing was sent, because the service's name can't be looked up, or leads to an address that isn't public") from e
     data = json.dumps(body).encode()
     s = _open(to, found)
+    try:
+        still()
+    except BaseException:
+        s.close()
+        raise
     web = http.client.HTTPSConnection(to.host, to.port, context=s.context)
     web.sock, web.auto_open = s, 0  # never a connection of its own, which would look the name up again
     try:
@@ -262,17 +277,17 @@ def ask(address: str, key: str, body: dict, seconds: float) -> Answer:
                 "Accept-Encoding": "identity", "User-Agent": "tealeaves", "Connection": "close"})
             r = web.getresponse()
             if 300 <= r.status < 400:
-                raise Failed(f"{to.name} sent the request on to another address, which isn't followed")
+                raise Failed(f"{to.name} sent the request on to another address, which isn't followed", sent=True)
             if (r.getheader("Content-Encoding") or "identity").strip().lower() != "identity":
-                raise Failed(f"{to.name} answered in a form that wasn't asked for")
+                raise Failed(f"{to.name} answered in a form that wasn't asked for", sent=True)
             most = MOST_BYTES if r.status == 200 else MOST_OF_AN_ERROR
             said = r.read(most + 1)
             if r.status == 200 and len(said) > most:
-                raise Failed(f"{to.name} sent an answer that is too long")
+                raise Failed(f"{to.name} sent an answer that is too long", sent=True)
     except TimeoutError as e:
-        raise Failed(f"{to.name} didn't answer in time", slow=True) from e
+        raise Failed(f"{to.name} didn't answer in time", slow=True, sent=True) from e
     except (OSError, http.client.HTTPException, ValueError) as e:
-        raise Failed(f"{to.name} ended the connection without an answer that can be read") from e
+        raise Failed(f"{to.name} ended the connection without an answer that can be read", sent=True) from e
     finally:
         web.close()
         s.close()

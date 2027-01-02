@@ -32,7 +32,8 @@ The lines in `.env` win, and Settings says so. Either way nothing is sent until 
 
 - tealeaves asks it directly, at the address plus `/chat/completions`. The model gateway has no part in it.
 - It has to be on the internet, under a name, with `https` and a valid certificate. Port 443 and those from 1024 on work. tealeaves
-    looks the name up for each request and sends nothing when it leads to a home network, or to another address (a redirect).
+    looks the name up for each request and sends nothing when it leads to a private address, as home networks use, or to another
+    address (a redirect). With IPv6, a device at home can have a public address, and that one isn't refused.
 - No proxy is used, also when the server's environment names one.
 - For a model on your own network, set up [your own model](../install/local-models.md) instead.
 - Another address counts as another provider, and needs its key again.
@@ -43,7 +44,8 @@ For all of them:
 - **Another provider starts every OK anew.** What was waiting is made again and asks again. Another key or model of the same provider
     keeps your OK.
 - **Removing takes one press.** What hasn't been sent yet then stays here. Also end the key at the provider: a backup from before has it still, encrypted.
-- **The budget counts tokens.** tealeaves knows no prices, so set a spending limit with the provider too.
+- **The budget counts tokens.** A request that was sent and failed counts too. tealeaves knows no prices, so set a
+    spending limit with the provider too.
 - **On an install from before this release**, the model gateway needs new lines first. Take the new `docker-compose.yml` and run
     `docker compose up -d`. With `app/docker-compose.yml`, take its `litellm` folder too and run
     `sudo bash tools/make_secrets.sh` first. If you have a LiteLLM file of your own, copy into it what `app/litellm/config.yaml` has

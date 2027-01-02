@@ -25,8 +25,8 @@ def service(tmp_path, monkeypatch):
     it.close()
 
 
-def ask(seconds=10, at=AT):
-    return outside_service.ask(at, KEY, BODY, seconds)
+def ask(seconds=10, at=AT, still=lambda: None):
+    return outside_service.ask(at, KEY, BODY, seconds, still)
 
 
 # ---------------------------------------------------------------- the address
@@ -70,7 +70,7 @@ def test_a_public_address(address):
     "192.0.2.1", "198.18.0.1", "198.19.255.255", "198.51.100.1", "203.0.113.1", "192.88.99.1", "168.63.129.16",
     "::", "::1", "fe80::1", "fe80::1%eth0", "2606:4700::1%eth0", "fec0::1", "fc00::1", "fd00::1", "fd00:ec2::254", "ff02::1", "100::1", "2001:db8::1", "3fff::1", "4000::1",
     "::ffff:10.0.0.1", "::ffff:8.8.8.8", "::8.8.8.8", "::ffff:0:8.8.8.8", "64:ff9b::8.8.8.8", "64:ff9b:1::8.8.8.8", "2002:0a00:0001::1", "2002:0808:0808::1",
-    "2001::1", "2001:0:4136:e378:8000:63bf:3fff:fdd2", "2606:4700::5efe:10.0.0.1", "2606:4700::200:5efe:8.8.8.8",
+    "2001::1", "2001:20::1", "2001:1::1", "2001:4:112::1", "2001:0:4136:e378:8000:63bf:3fff:fdd2", "2606:4700::5efe:10.0.0.1", "2606:4700::200:5efe:8.8.8.8",
     "2130706433", "0x7f.1", "127.1", "0177.0.0.1", "a.example.com", ""])
 def test_an_address_that_isnt_public(address):
     assert not outside_service.is_public(address)
@@ -320,11 +320,44 @@ def test_the_text_is_never_sent_without_encryption_when_time_is_up():
 
 
 def test_within():
-    assert outside_service.within(1, lambda: 5) == 5
-    with pytest.raises(KeyError):
-        outside_service.within(1, lambda: {}["x"])
-    with pytest.raises(TimeoutError):
-        outside_service.within(0.05, lambda: time.sleep(0.5))
+    slots, over, began = threading.BoundedSemaphore(2), threading.Event(), []
+    for _ in range(5):  # each gives its place back
+        assert outside_service.within(1, lambda: 5, slots) == 5
+        with pytest.raises(KeyError):
+            outside_service.within(1, lambda: {}["x"], slots)
+    for _ in range(5):
+        with pytest.raises(TimeoutError):
+            outside_service.within(0.05, lambda: (began.append(1), over.wait(5)), slots)
+    assert len(began) == 2  # those that don't end keep the others from starting
+    over.set()
+    assert outside_service.within(2, lambda: 6, slots) == 6
+
+
+def test_the_last_word_is_asked_for_when_the_connection_is_there(service):
+    """And right before anything is sent: a no closes it."""
+    def no():
+        assert service.names == [NAME]
+        raise RuntimeError("not any more")
+    with pytest.raises(RuntimeError):
+        ask(still=no)
+    time.sleep(0.1)
+    assert service.asked == []
+
+
+def test_an_error_says_whether_the_request_had_gone(service):
+    service.answers = [says({}, 302), lambda s: None, says(b"x", headers=[("Content-Encoding", "gzip")]), lambda s: time.sleep(1)]
+    for _ in range(4):
+        with pytest.raises(Failed) as e:
+            ask(0.4)
+        assert e.value.sent
+    service.shows("other.example.com")
+    with pytest.raises(Failed) as e:
+        ask()
+    assert not e.value.sent
+    service.found = ["10.0.0.1"]
+    with pytest.raises(Failed) as e:
+        ask()
+    assert not e.value.sent
 
 
 def test_only_the_model_client_asks_a_service():

@@ -51,6 +51,8 @@ UNREAD = "outside_key_unread"    # in app state: whether the worker can't read t
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,99}")
 SERVICES_MODEL = re.compile(r"[A-Za-z0-9@][A-Za-z0-9._:/@+-]{0,99}")
 KEY = re.compile(r"[!-~]{16,400}")
+# No model's name has so many letters and digits without a - . _ / or : between them: 24, or 20 with a digit in it
+LONG_RUN = re.compile(r"[A-Za-z0-9]{24}|(?=[A-Za-z]*[0-9])[A-Za-z0-9]{20}")
 PART = 8  # so many characters of a key in a row count as a part of it
 
 
@@ -82,7 +84,7 @@ class Target:
     @property
     def family(self) -> str:
         """How alias begins for every model of this provider."""
-        return DIRECT if self.service else f"outside-{self.provider}/"
+        return f"{DIRECT}{self.provider}/" if self.service else f"outside-{self.provider}/"
 
 
 def named(provider: str | None) -> str:
@@ -94,6 +96,16 @@ def named(provider: str | None) -> str:
 def words(provider: str | None, start: bool = False) -> str:
     """The outside model on a page: its provider's name, where that is known."""
     return named(provider) or ("The" if start else "the") + " outside model"
+
+
+def looks_like_a_key(text: str) -> bool:
+    """Whether a name that was typed is more likely a key in the wrong field."""
+    return text.strip().lower().startswith("sk-") or bool(LONG_RUN.search(text))
+
+
+def services_model(alias: str) -> str:
+    """The name of the model as the service knows it, from Target.alias."""
+    return alias.removeprefix(DIRECT).partition("/")[2]
 
 
 def route_of(alias: str | None) -> bool:
@@ -166,6 +178,8 @@ def save(conn, c: cfg.Config, provider: str, model: str, key: str, address: str 
     if not (SERVICES_MODEL if provider == SERVICE else MODEL).fullmatch(model):
         raise Invalid("That isn't the name of a model. It has letters, digits, dots and dashes only."
                       if provider != SERVICE else "Enter the model's name, as the service writes it.")
+    if looks_like_a_key(model):
+        raise Invalid("That looks like a key. Enter the model's name there.")
     if env_has(conn, c):
         raise Invalid("The server's environment sets the outside model, so no key is used from here.")
     to = None
@@ -349,17 +363,38 @@ def look(conn, c: cfg.Config) -> Target:
 
 # ---------------------------------------------------------------- the key in an answer
 
-def without(text: str, key: str | None) -> str:
-    """A text from the gateway without the key: as it is, url-encoded, or any part of it of PART characters or more."""
+def _pieces(key: str) -> set[str]:
+    ways = {key, quote(key, safe=""), quote_plus(key), json.dumps(key)[1:-1]}
+    return {way[i:i + PART] for way in ways for i in range(len(way) - PART + 1)}
+
+
+def without(text: str, key: str | None, pieces: set[str] | None = None) -> str:
+    """An answer's text without the key: as it is, url-encoded, or any part of it of PART characters or more. pieces: _pieces(key)."""
     if not key or not text:
         return text
     hit = bytearray(len(text))
-    ways = {key, quote(key, safe=""), quote_plus(key), json.dumps(key)[1:-1]}
-    for piece in {way[i:i + PART] for way in ways for i in range(len(way) - PART + 1)}:
+    for piece in pieces or _pieces(key):
         at = -1
         while (at := text.find(piece, at + 1)) >= 0:
             hit[at:at + PART] = b"\1" * PART
     return re.sub("\0+", "[key]", "".join("\0" if h else ch for ch, h in zip(text, hit))) if any(hit) else text
+
+
+def without_in(data, key: str | None):
+    """The same for what an answer's JSON holds, where a key that was written with \\u signs can be read again."""
+    if not key or without(written := json.dumps(data, ensure_ascii=False), key) == written:
+        return data
+    pieces = _pieces(key)
+
+    def clean(x):
+        if isinstance(x, dict):
+            return {without(k, key, pieces): clean(v) for k, v in x.items()}
+        if isinstance(x, list):
+            return [clean(v) for v in x]
+        if isinstance(x, str):
+            return without(x, key, pieces)
+        return x if without(str(x), key, pieces) == str(x) else "[key]"
+    return clean(data)
 
 
 def missing(conn, c: cfg.Config) -> list[tuple[str, str, str]]:
