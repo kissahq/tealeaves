@@ -145,7 +145,7 @@ def _one(key: str) -> str:
 
 def _found(payload) -> dict[str, int] | None:
     """What an answer to a search of messages holds."""
-    if isinstance(payload, dict) and isinstance(found := payload.get("conversations"), list):
+    if isinstance(payload, dict) and "searched" in payload and isinstance(found := payload.get("conversations"), list):
         return {"conversations": len(found), "messages": sum(len(x["messages"]) for x in found)}
     return None
 

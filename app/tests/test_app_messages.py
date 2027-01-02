@@ -993,6 +993,10 @@ def test_without_its_model_the_job_ends_and_nothing_is_kept_of_it(apps, monkeypa
     assert not apps.texts()
 
 
+def test_what_another_payload_holds_is_said_as_before():
+    assert outbound.counts({"conversations": [{"messages": [1, 2]}]}) == "1 conversation" == outbound.counts({"conversations": [{"text": "x"}]})
+
+
 def test_an_ok_for_apps_goes_by_their_level_and_not_by_the_outside_model(apps, page):
     from tealeaves import outside_key
     from tealeaves.api.pages import requests
