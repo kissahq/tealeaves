@@ -615,14 +615,14 @@ def _half_searchable(on: bool) -> None:
 
 
 def _app_search(where: str | None) -> None:
-    """An app that may search your messages (#295), for a model that runs there, with the newest third prepared and an answer waiting for your
-    OK; or none."""
+    """An app that may search your messages (#295), for a model that runs there, with the newest third prepared and two answers waiting for your
+    OK, one of which found nothing; or none."""
     from psycopg.types.json import Jsonb
 
     from tealeaves import app_messages, db
     from tealeaves.privacy import outbound
     with db.tx() as conn:
-        app_messages.clear(conn)
+        app_messages._empty(conn, 10)
         conn.execute("DELETE FROM outbound_pending WHERE job_type LIKE 'messages_%'")
         conn.execute("DELETE FROM outbound_log WHERE payload_hash = 'demo-messages'")
         conn.execute("UPDATE mcp_tokens SET message_search = CASE WHEN name = 'phone' THEN %s ELSE 'off' END", (where or "off",))
@@ -634,9 +634,10 @@ def _app_search(where: str | None) -> None:
             {"from": "Person_001", "text": "my dentist is on Place_004, shall I ask for a slot for you too?"}, {"from": "Self", "text": "yes please, any morning"}]}],
             "total": 1, "next_cursor": None, "searched": {"conversations": 412, "of": 1236, "since": {"days_ago": 190}},
             "notes": "Messages have stand-ins for the names that tealeaves finds."}
-        conn.execute("""INSERT INTO outbound_pending (job_type, destination, payload, replacements, created_at, token_id)
-                        SELECT %s, 'mcp', %s, '[]', now() - interval '5 minutes', id FROM mcp_tokens WHERE name = 'phone'""",
-                     (f"messages_{where}", Jsonb({"hash": "demo-messages", "body": body})))
+        for waits, question in ((body, "demo"), ({**body, "conversations": [], "total": 0}, "demo of nothing")):
+            conn.execute("""INSERT INTO outbound_pending (job_type, destination, payload, replacements, created_at, token_id)
+                            SELECT %s, 'mcp', %s, '[]', now() - interval '5 minutes', id FROM mcp_tokens WHERE name = 'phone'""",
+                         (f"messages_{where}", Jsonb({"question": question, "hash": "demo-messages", "body": waits})))
         conn.execute("""INSERT INTO outbound_log (at, destination, purpose, payload_hash, token_count, approved_by, what, size_bytes, token_id)
                         SELECT now() - interval '1 hour', 'mcp', %(p)s, 'demo-messages', 180, 'mcp_token', %(w)s, 720, id FROM mcp_tokens WHERE name = 'phone'""",
                      {"p": f"mcp:search_messages_{where}", "w": outbound.describe(f"mcp:search_messages_{where}", body)})

@@ -403,7 +403,7 @@ def test_an_ok_is_for_the_answer_you_saw(apps):
     assert body["total"] == 2 and not waiting(apps, "approved")
 
 
-def test_stop_takes_back_all_that_it_let_through(apps, page):
+def test_stop_takes_back_all_that_it_let_through(apps, page, monkeypatch):
     apps.talk(apps.with_ben, "soup and stew")
     apps.ready()
     for q in ("soup", "stew", "and"):
@@ -416,6 +416,8 @@ def test_stop_takes_back_all_that_it_let_through(apps, page):
     decide(apps, "approve_type")
     cfg.set_state(apps.conn, "outside_approved_job_types", {"messages_outside": "2020-01-01T00:00:00+00:00"})
     apps.conn.commit()
+    monkeypatch.setattr(search, "find", lambda *a, **kw: pytest.fail("searched"))
+    monkeypatch.setattr(server, "_later", lambda do: None)
     assert told(apps, "stew") == server.WAITS
 
 
