@@ -77,9 +77,11 @@ def kind(status: int, text: str = "") -> str:
     return "error" if status >= 500 else "refused"
 
 
-def words(status: int, text: str = "", model: str = MODEL) -> str:
-    """What to keep of an answer that is an error. text is only read for its kind."""
-    return f"{model}{WORDS[kind(status, text)]} (gateway said {status})"
+def words(status: int, text: str = "", model: str = MODEL, service: bool = False) -> str:
+    """What to keep of an answer that is an error. text is only read for its kind. service: it is from an outside service that was asked
+    directly, whose log nobody here can read (#8)."""
+    said = WORDS[kind(status, text)]
+    return f"{model}{said.partition(', and its own log')[0]} (service said {status})" if service else f"{model}{said} (gateway said {status})"
 
 
 def whole(e: BaseException, asks_model: bool) -> str:

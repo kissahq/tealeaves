@@ -139,7 +139,7 @@ def test_adding_and_replacing_take_the_password_and_removing_one_press(here):
     a = admin(app_of())
     for wrong in ("", "not it"):
         r = a.post(PAGE, data=form(password=wrong))
-        assert "That+password+isn" in r.headers["location"] and KEY not in r.headers["location"]
+        assert r.status_code == 400 and "That password isn't right" in unescape(r.text) and KEY not in r.text
         here.rollback()
         assert outside_key.kept(here) is None
     assert a.post(PAGE, data=form()).headers["location"].startswith("/settings/models?msg=Saved")
@@ -169,7 +169,7 @@ def test_single_sign_on_signs_in_again_first(here, provider):  # noqa: F811
     here.commit()
     page = text(c, PAGE)
     assert "You sign in again first." in page and f'href="{PAGE}/sign-in"' in page and "Your password" not in page
-    assert "Sign+in+again+first" in c.post(PAGE, data=form()).headers["location"]
+    assert "Sign in again first" in c.post(PAGE, data=form()).text
     here.rollback()
     assert outside_key.kept(here) is None
     assert c.get(PAGE + "/sign-in").headers["location"].startswith("http")
@@ -216,11 +216,11 @@ def test_the_key_is_encrypted_and_in_nothing_else(here, caplog, monkeypatch):
     a.post(PAGE, data=form())
     for choice, key in ((GPT, KEY), (GPT, KEY.upper()), (SONNET, KEY2)):  # refused: it is under the other provider
         r = a.post(PAGE, data=form(choice, key))
-        assert "A+key+from+Anthropic+begins+with+sk-ant-" in r.headers["location"] and key[:12] not in r.headers["location"]
+        assert "A key from Anthropic begins with sk-ant-" in r.text and key[:12] not in unescape(r.text)
     for name in (KEY, "sk-" + "x" * 30):  # the key in the wrong field
-        assert name[:12] not in unescape(a.post(PAGE, data=form("anthropic:other", KEY, name=name)).headers["location"])
+        assert name[:12] not in unescape(a.post(PAGE, data=form("anthropic:other", KEY, name=name)).text)
     for bad in ("short", KEY + " " + KEY, "é" * 30):
-        assert "isn%27t+a+key" in a.post(PAGE, data=form(key=bad)).headers["location"]
+        assert "isn't a key" in unescape(a.post(PAGE, data=form(key=bad)).text)
     Gateway(monkeypatch, (401, f"refused {KEY}"))
     with pytest.raises(LLMError):
         outbound.approve_type(here, "session_summary")
@@ -308,7 +308,7 @@ def test_the_servers_own_outside_model_wins(here, monkeypatch, how):
     page = text(a, "/settings/models")
     assert "the server's environment sets the outside model" in page and "Replace the key" not in page and "Remove the key" in page
     assert 'name="key"' not in a.get(PAGE).text
-    assert "environment+sets" in a.post(PAGE, data=form(key=KEY2)).headers["location"]
+    assert "environment sets" in a.post(PAGE, data=form(key=KEY2)).text
     with pytest.raises(outside_key.Invalid):
         add(here, key=KEY2)
 
@@ -429,7 +429,7 @@ def test_a_gateway_that_doesnt_say_its_log_is_quiet_gets_no_key(here, monkeypatc
     a = admin(app_of())
     page = text(a, PAGE)
     assert "may write a key in its log, so it gets none" in page and "docker compose up -d" in page and 'name="key"' not in page
-    assert "can%27t+take+a+key" in a.post(PAGE, data=form(key=ANOTHER)).headers["location"]
+    assert "can't take a key" in unescape(a.post(PAGE, data=form(key=ANOTHER)).text)
     here.rollback()
     assert outside_key.read(here) == KEY and gw.asked == []
 
@@ -475,7 +475,7 @@ def test_only_the_door_makes_a_gate_and_reads_the_key():
         for n in ast.walk(ast.parse(f.read_text())):
             if isinstance(n, ast.Call) and getattr(n.func, "attr", getattr(n.func, "id", "")) == "Gate":
                 gates.add(f.name)
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "read" \
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("read", "opened") \
                     and getattr(n.func.value, "id", "") == "outside_key":
                 reads.add(f.name)
     assert gates == {"outbound.py"} and reads == {"outbound.py"}
@@ -839,7 +839,7 @@ def test_the_model_is_one_of_a_list_or_another_name(here):
         assert f"Another model from {it.name}" in page and all(f'value="{p}:{m}"' in page for m in it.models)
     assert f'value="{SONNET}" checked' in page
     for choice, name in (("anthropic:other", ""), ("anthropic:other", "a name"), ("anthropic:not-in-the-list", ""), ("else:x", ""), ("", "")):
-        assert "error=" in a.post(PAGE, data=form(choice, name=name)).headers["location"], choice
+        assert a.post(PAGE, data=form(choice, name=name)).status_code == 400, choice
     assert "msg=Saved" in a.post(PAGE, data=form("openai:other", KEY2, name="some-model.1")).headers["location"]
     here.rollback()
     assert now(here).alias == "outside-openai/some-model.1"
