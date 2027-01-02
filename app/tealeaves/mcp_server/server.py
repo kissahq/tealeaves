@@ -18,14 +18,17 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import threading
 import time
 import unicodedata
 from collections import deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 
@@ -39,13 +42,13 @@ from starlette.routing import Mount, Route
 
 from .. import check_jobs, check_status, search as words_search
 from .. import config as cfg
-from .. import app_index, app_messages, db, eligible, embedding, logs
+from .. import app_index, app_messages, db, eligible, embedding, logs, search_index
 from ..analysis import llm_jobs
 from ..analysis.sessions import SUMMARY_READ
 from ..chats import hold_people
 from ..api import guard
 from ..privacy import gate, level, outbound
-from ..privacy.anonymiser import Anonymiser, ExtraCheckNotRun, ForgottenUnknown
+from ..privacy.anonymiser import TOKEN_RE, Anonymiser, ExtraCheckNotRun, ForgottenUnknown, Keyring
 from . import tokens
 
 log = logging.getLogger(__name__)
@@ -1054,6 +1057,8 @@ NOT_HOME = ("This token may search messages for a model on your own network, and
             "address that tealeaves has at home, or say on the Apps page that its model runs outside.")
 MESSAGES_PREPARING = "Messages are being prepared for connected apps, so they can't be searched now. Ask again in a few minutes."
 TOO_LONG = "This search takes too long. Ask for fewer or rarer words."
+NOT_A_CURSOR = "That cursor isn't one that this search gave out, or there are no more conversations. Leave it out to begin again."
+DECLINED = "This answer was declined in tealeaves."
 WAITS = "This answer waits for approval on the Requests page in tealeaves. Ask the same again once it is approved."
 CHANGED = "Something in this answer was changed in tealeaves while it was being made. Ask again."
 _NO_MEASUREMENT = frozenset({"recall"})
@@ -1063,40 +1068,156 @@ _NO_MEASUREMENT = frozenset({"recall"})
              description="Search the messages themselves by their words (not by meaning): other forms and small misspellings are found, and "
                          "words in quotation marks only as they stand. query: up to 300 characters. person: a token from list_people, or all. "
                          "Gives the 20 conversations that fit best, 5 a page, each with up to three messages and who wrote them; pass "
-                         "next_cursor as cursor for the next. searched says how many conversations were looked at and since when. An answer "
-                         "can wait for approval in tealeaves first.")
+                         "next_cursor as cursor for the next, with the same query. searched says how many conversations were looked at and since when. An answer "
+                         "can wait for approval in tealeaves first, each time.")
 def search_messages(query: str, person: str = "all", cursor: str = "") -> dict:
     """Every step before the query is read is the same for any query, and from then on only app_messages.py is read: what an answer
-    says, and how long it takes, depends on no text that an app may not read."""
+    says, and how long it takes, depends on no text that an app may not read. While answers ask for your OK, an app learns nothing at all
+    before that: it is told to wait before anything is searched, in the same words and as fast whatever there is (_ask_first)."""
     caller = tokens.CURRENT.get()
     where = caller.message_search if caller and caller.id is not None else tokens.OFF
     if where not in (tokens.OWN, tokens.OUTSIDE):
         raise Refused(tokens.NOT_IN_SCOPE)
     if where == tokens.OWN and not _FROM_HOME.get():
         raise Refused(NOT_HOME)
-    without = _NO_MEASUREMENT if where == tokens.OWN else frozenset()
     with db.tx() as conn:
         c = cfg.Config.load(conn)
-        _gate(conn, c, without=without)
+        _gate(conn, c, without=_NO_MEASUREMENT if where == tokens.OWN else frozenset())
         pid, error = _who(conn, c, person)
         if error:
             raise Refused(f"{error['error']}: ask with a token from list_people, or all.")
         try:
-            for _try in range(SEARCH_TRIES):
-                with words_search.turn():
-                    found = app_messages.find(conn, c, _typed(query), pid)
-                    how_far = app_messages.progress(conn)
-                conn.commit()
+            app_messages.ready(conn, c)
+        except app_messages.Preparing:
+            raise Refused(MESSAGES_PREPARING) from None
+        except ForgottenUnknown as e:
+            raise Refused(str(e)) from None
+        typed = _typed(query)
+        if not search_index.runs(TOKEN_RE.sub(" ", typed)):
+            raise Refused(NO_WORD)
+        asked = _Asked(caller, typed, pid, Keyring.load().hmac_key)
+        asked.turn_to(cursor)
+        first = _ask_first(conn, c, asked)
+    return _search_messages(asked, first)
+
+
+@dataclass
+class _Asked:
+    """One page of a search of messages that an app asked for."""
+    caller: tokens.Caller
+    typed: str
+    person: int | None
+    key: bytes = field(repr=False)
+    start: int = 0
+
+    def _hash(self, *what) -> str:
+        return hmac.new(self.key, json.dumps(["messages", self.caller.id, self.kind, self.typed, self.person, *what]).encode(), hashlib.sha256).hexdigest()
+
+    @property
+    def kind(self) -> str:
+        return f"messages_{self.caller.message_search}"
+
+    @property
+    def question(self) -> str:
+        """What stands for it where an answer waits: a keyed hash, never the words."""
+        return self._hash("question", self.start)
+
+    def cursor(self, start: int) -> str:
+        return f"{start}.{self._hash('cursor', start)[:24]}"
+
+    def turn_to(self, cursor: str) -> None:
+        """Go to the page of this cursor. Only an answer that left has one in it, so none says whether there is such a page."""
+        if not cursor:
+            return
+        start = next((n for n in range(MESSAGES_PAGE, app_messages.MOST, MESSAGES_PAGE) if hmac.compare_digest(self.cursor(n).encode(), str(cursor).encode())), None)
+        if start is None:
+            raise Refused(NOT_A_CURSOR)
+        self.start = start
+
+
+MAKE_TRIES, MAKE_AGAIN_S = 5, 2  # of an answer that is made for you to look at, where other work was in its way
+_making: dict[int, set[str]] = {}  # {token: the questions whose answers are being made for you to look at}
+_making_now = threading.Lock()
+_maker = ThreadPoolExecutor(2, thread_name_prefix="answers-for-your-ok")
+
+
+def _later(do: Callable[[], None]) -> None:
+    _maker.submit(contextvars.copy_context().run, do)
+
+
+def _ask_first(conn, c, asked: _Asked) -> bool:
+    """Whether this one goes only with an OK, which it has then. Refused before anything is searched when it has none: the answer is made
+    after this call has ended, for the Requests page. So neither the words of the refusal nor its time say what there is, and the limit
+    counts questions, whatever is found."""
+    if not outbound.asks_first(conn, c, asked.kind, level.of(c, "apps")):
+        return False
+    token, question = asked.caller.id, asked.question
+    said = outbound.answer_to(conn, asked.kind, token, question)
+    if said == "approved":
+        return True
+    if said == "rejected":
+        raise Refused(DECLINED)
+    with _making_now:
+        mine = _making.setdefault(token, set())
+        open_ = mine | outbound.questions_waiting(conn, token)  # one that is stored meanwhile is in both
+        if question in open_:
+            raise Refused(WAITS)
+        if len(open_) >= outbound.MOST_WAITING:
+            raise Refused(_full())
+        mine.add(question)
+
+    def make() -> None:
+        try:
+            _CALL.set(None)
+            for _try in range(MAKE_TRIES):
                 try:
-                    return _found_messages(conn, c, caller, found, how_far, cursor, without)
+                    _search_messages(asked, True, keep=True)
+                except Refused as e:
+                    if str(e) in (WAITS, DECLINED, _full()):
+                        break
+                time.sleep(MAKE_AGAIN_S)
+        except Exception as e:
+            log.warning("an answer for a connected app couldn't be made: %s", logs.what(e))
+        finally:
+            with _making_now:
+                mine.discard(question)
+    _later(make)
+    raise Refused(WAITS)
+
+
+def _full() -> str:
+    return f"{outbound.MOST_WAITING} answers wait for approval on the Requests page in tealeaves already. Ask again after that."
+
+
+def _search_messages(asked: _Asked, first: bool, keep: bool = False) -> dict:
+    """The answer. first: it goes only with an OK, so every way in which a search can end is one that you see first. keep: it is only put on the
+    Requests page, and never goes."""
+    with db.tx() as conn:
+        c = cfg.Config.load(conn)
+        try:
+            for _try in range(SEARCH_TRIES):
+                why = ""
+                try:
+                    with words_search.turn():
+                        found = app_messages.find(conn, c, asked.typed, asked.person)
+                        how_far = app_messages.progress(conn)
+                except (words_search.NothingTyped, words_search.TooLong) as e:
+                    why = TOO_LONG if isinstance(e, words_search.TooLong) else NO_WORD
+                    if not first:
+                        raise Refused(why) from None
+                    conn.rollback()
+                    found, how_far = app_messages.nothing(conn, c), app_messages.progress(conn)
+                conn.commit()
+                if asked.start and asked.start >= len(found.conversations):
+                    if not first:
+                        raise Refused(NOT_A_CURSOR)
+                    why = why or NOT_A_CURSOR
+                try:
+                    return _found_messages(conn, c, asked, found, how_far, why, keep)
                 except app_messages.NotWhole as e:  # a check took out more than the search knew: it is made again from what is left
                     app_messages.take(conn, c, found.digest, e.now)
         except app_messages.Preparing:
             raise Refused(MESSAGES_PREPARING) from None
-        except words_search.NothingTyped:
-            raise Refused(NO_WORD) from None
-        except words_search.TooLong:
-            raise Refused(TOO_LONG) from None
         except (words_search.Busy, app_index.Waiting, level.Changed):
             raise Refused(BUSY) from None
         except ForgottenUnknown as e:
@@ -1104,13 +1225,17 @@ def search_messages(query: str, person: str = "all", cursor: str = "") -> dict:
     raise Refused("The privacy checks changed this answer while it was being made. Ask again.")
 
 
-def _found_messages(conn, c, caller, found: app_messages.Found, how_far: app_messages.Progress, cursor: str, without: frozenset[str]) -> dict:
-    page, more = _page(found.conversations, cursor, MESSAGES_PAGE)
+def _found_messages(conn, c, asked: _Asked, found: app_messages.Found, how_far: app_messages.Progress, why: str, keep: bool) -> dict:
+    """why: what the notes say instead, where there is no answer."""
+    caller, last = asked.caller, asked.start + MESSAGES_PAGE
+    page, more = found.conversations[asked.start:last], asked.cursor(last) if last < len(found.conversations) else None
     now, anon = datetime.now(timezone.utc), Anonymiser(conn, c)
     senders = {int(m.who) for x in page for m in x.messages if m.who and not m.me}
     people = senders | {x.person_id for x in page if x.person_id is not None}
     called = anon._person_tokens(sorted(people)) if people else {}
     conn.commit()
+    if senders - called.keys():  # somebody was forgotten since the search
+        raise Refused(CHANGED)
     places = {(x.id, m.id): app_messages.place(m) for x in page for m in x.messages}
     texts = {(x.id, m.id): app_messages.whole_text(m) for x in page for m in x.messages}
     items = [{"session": x.id, **_when(c, x.started_at, now), "person": called.get(x.person_id), "group": x.group,
@@ -1127,39 +1252,40 @@ def _found_messages(conn, c, caller, found: app_messages.Found, how_far: app_mes
             for (sid, ids), x in zip(keys, answer["conversations"])]}
 
     def last_look(conn, clean) -> None:
-        now = cfg.Config.load(conn)
-        if app_messages.choice_now(conn, caller.id) != caller.message_search:  # before the texts, as who turns it off takes them in this order
+        # Each held until the answer is logged, in the order that app_messages.py says
+        if app_messages.choice_now(conn, caller.id) != caller.message_search:
             raise Refused(CHANGED)
-        if page:  # an answer without a message has nothing to approve
-            _approved(conn, now, caller, clean, people, sorted(x.id for x in page))
-        if not app_messages.still(conn, now, found, texts):
+        level.hold_apps(conn)
+        if not app_messages.still(conn, cfg.Config.load(conn), found, texts):
             raise Refused(CHANGED)
+        _approved(conn, asked, clean, people, sorted(x.id for x in page), keep)
 
     return _respond(f"{tokens.MESSAGES_TOOL}_{caller.message_search}", {
         "conversations": items, "total": len(found.conversations), "next_cursor": more,
         "searched": {"conversations": how_far.done, "of": how_far.of, "since": _when(c, how_far.back_to, now) or None},
-        "notes": (NAMED if found.as_written else MESSAGES_STAND_INS) + ("" if how_far.done >= how_far.of else " Older conversations are still being prepared.")},
-        keep=frozenset({"notes"}), read=Read(people=people), whole=whole, last_look=last_look, without=without)
+        "notes": why or (NAMED if found.as_written else MESSAGES_STAND_INS) + ("" if how_far.done >= how_far.of else " Older conversations are still being prepared.")},
+        keep=frozenset({"notes", "next_cursor"}), read=Read(people=people), whole=whole, last_look=last_look,
+        without=_NO_MEASUREMENT if caller.message_search == tokens.OWN else frozenset())
 
 
 MESSAGES_STAND_INS = ("Messages have stand-ins for the names that tealeaves finds. Ask about a person by their stand-in: a name that is typed "
                       "finds nothing by itself.")
 
 
-def _approved(conn, c, caller, clean, people: set[int], sessions: list[int]) -> None:
+def _approved(conn, asked: _Asked, clean, people: set[int], sessions: list[int], keep: bool) -> None:
     """Refused unless this answer may go without asking you, or was approved: you see it on the Requests page just as it would go."""
-    anon = Anonymiser(conn, c)
+    anon, answer = Anonymiser(conn, cfg.Config.load(conn)), clean.payload
     named = {pid for t in set(re.findall(r"\bPerson_\d{3,}\b", clean.json())) if (pid := anon.person_for_token(t)) is not None}
     # An approval holds for the same messages on another day too
-    same = json.dumps([[{k: v for k, v in x.items() if k not in ("days_ago", "date")} for x in clean.payload["conversations"]],
-                       clean.payload.get("names"), type(clean).__name__], ensure_ascii=False, sort_keys=True, default=str)
-    held = outbound.hold_for_mcp(conn, c, outbound.MESSAGES[clean.purpose], clean, person_ids=sorted(people | named), session_ids=sessions,
-                                 same=hashlib.sha256(same.encode()).hexdigest(), most=outbound.MOST_WAITING, token_id=caller.id)
-    if held == "go":
+    same = json.dumps([[{k: v for k, v in x.items() if k not in ("days_ago", "date")} for x in answer["conversations"]], answer["total"],
+                       answer.get("names"), type(clean).__name__], ensure_ascii=False, sort_keys=True, default=str)
+    held = outbound.hold_answer(conn, asked.kind, clean, asked.caller.id, asked.question, hashlib.sha256(same.encode()).hexdigest(),
+                                person_ids=sorted(people | named), session_ids=sessions)
+    if held == "go" and not keep:
         return
-    conn.commit()
-    raise Refused({"held": WAITS, "rejected": "This answer was declined in tealeaves.",
-                   "full": f"{outbound.MOST_WAITING} answers wait for approval on the Requests page in tealeaves already. Ask again after that."}.get(held, CHANGED))
+    if held == "held":
+        conn.commit()
+    raise Refused({"rejected": DECLINED, "full": _full()}.get(held, WAITS))
 
 
 def _check_llm(c, conn):

@@ -156,14 +156,13 @@ def rotate(conn, token_id: int) -> str | None:
 
 
 def revoke(conn, token_id: int) -> str | None:
-    """Stop a token at once, its rotated-out value too. Returns its name, or None if it wasn't live."""
-    from .. import app_messages  # here: it reads this module while it loads
+    """Stop a token at once, its rotated-out value too. Returns its name, or None if it wasn't live. Once it is saved, call
+    app_messages.empty_now()."""
     from ..privacy import outbound
     row = conn.execute(
         """UPDATE mcp_tokens SET revoked_at = now(), prev_valid_until = NULL
            WHERE id = %s AND revoked_at IS NULL RETURNING name""", (token_id,)).fetchone()
     outbound.drop_answers(conn, token_id)
-    app_messages.not_wanted(conn)
     return row[0] if row else None
 
 
@@ -174,17 +173,16 @@ def set_scope(conn, token_id: int, scope) -> bool:
 
 
 def set_message_search(conn, token_id: int, value: str) -> bool:
-    """Whether a live token may search messages, and for a model that runs where. Anything unknown turns it off."""
+    """Whether a live token may search messages, and for a model that runs where. Anything unknown turns it off. Once it
+    is saved, call app_messages.empty_now()."""
     from .. import app_messages  # here: it reads this module while it loads
     from ..privacy import outbound
-    was = conn.execute("SELECT message_search FROM mcp_tokens WHERE id = %s FOR UPDATE", (token_id,)).fetchone()
-    row = conn.execute("UPDATE mcp_tokens SET message_search = %s WHERE id = %s AND revoked_at IS NULL RETURNING id",
+    was = conn.execute("SELECT message_search FROM mcp_tokens WHERE id = %s FOR NO KEY UPDATE", (token_id,)).fetchone()
+    row = conn.execute("UPDATE mcp_tokens SET message_search = %s, message_search_at = now() WHERE id = %s AND revoked_at IS NULL RETURNING id",
                        (choice(value), token_id)).fetchone()
     if row and was[0] != choice(value):
         outbound.drop_answers(conn, token_id)
-    if choice(value) == OFF:
-        app_messages.not_wanted(conn)
-    elif row:
+    if row and choice(value) != OFF:
         app_messages.queue(conn)
     return bool(row)
 

@@ -7,8 +7,12 @@
 -- else counts as off.
 ALTER TABLE mcp_tokens ADD COLUMN message_search text NOT NULL DEFAULT 'off';
 
+-- When that was last chosen: the page that asks before outside is saved holds for the choice that it was opened with.
+ALTER TABLE mcp_tokens ADD COLUMN message_search_at timestamptz;
+
 -- Which token asked for an answer that waits for your OK. Empty for what no token's search asked for.
 ALTER TABLE outbound_pending ADD COLUMN token_id bigint REFERENCES mcp_tokens (id) ON DELETE SET NULL;
+CREATE INDEX outbound_pending_answers ON outbound_pending (token_id) WHERE job_type IN ('messages_own', 'messages_outside');
 
 -- The messages of one conversation as an app may read them. A row goes with the note that the conversation is in the index of your own
 -- search: the triggers of 065 delete that, in the same transaction, when a message in it is edited or deleted, when the chat or someone
@@ -114,3 +118,30 @@ BEGIN
 END $$;
 CREATE CONSTRAINT TRIGGER app_words_left AFTER INSERT ON app_words_due DEFERRABLE INITIALLY DEFERRED
     FOR EACH ROW WHEN (NEW.counts[1] < 0) EXECUTE FUNCTION app_words_left();
+
+-- ---------- the answers that wait for your OK
+
+-- They have texts of app_texts in them. So they go in the same transaction when one of those is deleted or changed, and all of them when
+-- the table is emptied. Who decides on one, or stores one, holds the same lock (privacy/outbound.py hold_answers).
+CREATE FUNCTION outbound_answers_hold() RETURNS void LANGUAGE sql AS
+    $$ SELECT pg_advisory_xact_lock(hashtextextended('tealeaves.answers', 0)) $$;
+
+CREATE FUNCTION app_texts_answers() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM outbound_pending WHERE job_type IN ('messages_own', 'messages_outside')) THEN
+        RETURN NULL;
+    END IF;
+    PERFORM outbound_answers_hold();
+    IF TG_OP = 'TRUNCATE' THEN
+        DELETE FROM outbound_pending WHERE job_type IN ('messages_own', 'messages_outside');
+    ELSE
+        DELETE FROM outbound_pending WHERE job_type IN ('messages_own', 'messages_outside') AND session_ids && ARRAY(SELECT session_id FROM changed);
+    END IF;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER app_texts_gone AFTER DELETE ON app_texts REFERENCING OLD TABLE AS changed
+    FOR EACH STATEMENT EXECUTE FUNCTION app_texts_answers();
+CREATE TRIGGER app_texts_changed AFTER UPDATE ON app_texts REFERENCING OLD TABLE AS changed
+    FOR EACH STATEMENT EXECUTE FUNCTION app_texts_answers();
+CREATE TRIGGER app_texts_emptied AFTER TRUNCATE ON app_texts
+    FOR EACH STATEMENT EXECUTE FUNCTION app_texts_answers();

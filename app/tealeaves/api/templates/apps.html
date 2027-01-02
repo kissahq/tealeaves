@@ -18,7 +18,7 @@
 <fieldset class="reach"><legend{% if id != 'new' %} class="visually-hidden"{% endif %}>Search your messages</legend>
 {% for value, label in messages.choices.items() %}<label><input type="radio" name="message_search" value="{{ value }}"{{ ' checked' if value == now }} aria-describedby="{{ id }}-{{ value }}"> <span>{{ label }}<br><span class="muted" id="{{ id }}-{{ value }}">
 {%- if value == 'off' %}{{ "What was prepared is deleted." if last else "The app can't read them." }}
-{%- elif value == 'own' %}Answers go to addresses on your network only.
+{%- elif value == 'own' %}A call that shows an address outside your network is refused.
 {%- else %}What other people wrote to you leaves your network, {{ 'with the real names' if messages.as_written else 'with stand-ins' }}.{% endif %}</span></span></label>{% endfor %}
 <p class="muted">tealeaves can't see where an app's model runs, so it goes by what you say here. If you aren't sure, choose outside.</p>
 </fieldset>

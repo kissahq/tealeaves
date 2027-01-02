@@ -10,7 +10,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 
 from ... import app_index, app_messages, check_jobs, config as cfg, db
 from ...mcp_server import tokens
-from ...privacy import level
+from ...privacy import level, outbound
 from .privacy_level import _caught
 from .shared import _paged, render
 
@@ -220,7 +220,7 @@ async def apps_new_token(request: Request):
             return _apps(request, error=f'A token called "{name}" already exists. Pick another name, or '
                                                 f'rotate that one.', form=keep)
         if keep["message_search"] == tokens.OUTSIDE and form.get("sure") != tokens.OUTSIDE:
-            return _ask_outside(request, conn, name, "/apps/tokens", [(k, v) for k, v in form.multi_items() if k != "sure"])
+            return _ask_outside(request, conn, name, "/apps/tokens", [(k, v) for k, v in form.multi_items() if k != "sure"], tokens.OUTSIDE)
         tid, value = tokens.create(conn, name, scope, int(days) if days else None, keep["message_search"])
         app_index.queue(conn, cfg.Config.load(conn))
     return _apps(request, created={"id": tid, "name": name, "value": value, "rotated": False})
@@ -241,6 +241,7 @@ def apps_rotate(request: Request, tid: int):
 def apps_revoke(tid: int):
     with db.tx() as conn:
         name = tokens.revoke(conn, tid)
+    app_messages.empty_now()
     msg = (f'Token "{name}" revoked. Apps using it are refused from now on.' if name
            else "That token was already revoked.")
     return RedirectResponse("/apps?msg=" + quote_plus(msg) + "#tokens", status_code=303)
@@ -273,12 +274,15 @@ async def apps_scope(request: Request, tid: int):
     return RedirectResponse("/apps?msg=" + quote_plus(msg) + "#tokens", status_code=303)
 
 
-def _ask_outside(request: Request, conn, name: str, action: str, fields: list[tuple[str, str]]):
-    """The page that asks before messages can go to a model outside your network. fields: the form that it goes on with."""
+def _ask_outside(request: Request, conn, name: str, action: str, fields: list[tuple[str, str]], sure: str):
+    """The page that asks before messages can go to a model outside your network. fields: the form that it goes on with. sure: what it says
+    as your yes."""
     c = cfg.Config.load(conn)
-    on = level.of(c, "apps")
+    on, mode, kind = level.of(c, "apps"), c.get("analysis.outside.require_preview") or "per_job_type", outbound.MESSAGES["mcp:search_messages_outside"]
+    approved = outbound.approvals_by_level(conn).get((kind, on)) if mode == "per_job_type" else None
     return render(request, "apps_outside.html", who=name, action=action, fields=fields, level=level.NAMES[on], as_written=on >= level.AS_WRITTEN,
-                  caught=_caught(conn, c) if on < level.AS_WRITTEN else None, asks=(c.get("analysis.outside.require_preview") or "per_job_type") != "never")
+                  caught=_caught(conn, c) if on < level.AS_WRITTEN else None, asks=mode != "never", by_kind=mode == "per_job_type",
+                  sure=sure, until=(approved + timedelta(days=outbound.APPROVAL_DAYS)).astimezone(cfg.tz(c)) if approved else None)
 
 
 @router.post("/apps/tokens/{tid}/messages", response_class=HTMLResponse)
@@ -287,10 +291,13 @@ async def apps_messages(request: Request, tid: int):
     form = await request.form()
     to = tokens.choice(form.get("message_search"))
     with db.tx() as conn:
-        row = conn.execute("SELECT name, message_search FROM mcp_tokens WHERE id = %s AND revoked_at IS NULL", (tid,)).fetchone()
-        if row and to == tokens.OUTSIDE != row[1] and form.get("sure") != tokens.OUTSIDE:
-            return _ask_outside(request, conn, row[0], f"/apps/tokens/{tid}/messages", [("message_search", tokens.OUTSIDE)])
+        row = conn.execute("SELECT name, message_search, message_search_at FROM mcp_tokens WHERE id = %s AND revoked_at IS NULL FOR NO KEY UPDATE", (tid,)).fetchone()
+        # Your yes is for the choice that the page before it was opened with, and for no later one
+        sure = row and f"{tokens.OUTSIDE} {row[2].timestamp() if row[2] else ''}".strip()
+        if row and to == tokens.OUTSIDE != row[1] and form.get("sure") != sure:
+            return _ask_outside(request, conn, row[0], f"/apps/tokens/{tid}/messages", [("message_search", tokens.OUTSIDE)], sure)
         ok = bool(row) and tokens.set_message_search(conn, tid, to)
+    app_messages.empty_now()
     msg = ("That token was revoked." if not ok else f"Saved. {row[0]} can't search your messages." if to == tokens.OFF else
            f"Saved. {row[0]} can search your messages once they are prepared.")
     return RedirectResponse("/apps?msg=" + quote_plus(msg) + "#tokens", status_code=303)

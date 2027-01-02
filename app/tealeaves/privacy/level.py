@@ -119,14 +119,17 @@ def raised(conn, c: cfg.Config) -> list[dict]:
     return [w | ({"to": outside_key.in_use(conn, c)} if w["way"] == "outside" else {}) for w in ways(c) if w["level"] > CAREFUL]
 
 
+def hold_apps(conn, alone: bool = False) -> None:
+    """The level for connected apps stays as it is until the transaction ends. An answer with messages in it takes this before it reads the
+    level for the last time, and who sets it is alone with it: no such answer goes once another one is saved."""
+    conn.execute(f"SELECT pg_advisory_xact_lock{'' if alone else '_shared'}(hashtextextended('tealeaves.apps_level', 0))")
+
+
 def choose(conn, way: str, value: str, who: str | int = "") -> None:
-    """Set a level. Who may raise one is the page's to ask. who: the account that does it, for the log."""
+    """Set a level. Who may raise one is the page's to ask, and to call app_messages.empty_now() once it is saved. who: the account that does it, for the log."""
     if value not in LEVELS:
         raise ValueError("no such level")
-    before = of(cfg.Config.load(conn), way)
+    if way == "apps":
+        hold_apps(conn, alone=True)
     cfg.set_ui_setting(conn, WAYS[way], value)
-    if way == "apps" and (before >= AS_WRITTEN) != (LEVELS[value] >= AS_WRITTEN):  # what apps search was made for the other one
-        from .. import app_messages  # here: it reads this module while it loads
-        app_messages.clear(conn)
-        app_messages.queue(conn)
     log.warning("the privacy level for %s is %s now, set by account %s", TITLES[way], NAMES[LEVELS[value]], who or "unknown")

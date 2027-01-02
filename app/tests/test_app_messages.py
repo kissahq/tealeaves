@@ -1,6 +1,7 @@
 """Messages that a connected app may search (#295): what it searches (app_messages.py) and the tool (mcp_server/server.py). All names and
 messages are made up. Needs DATABASE_URL (see conftest.py)."""
 import contextlib
+import contextvars
 import json
 import os
 import re
@@ -56,6 +57,7 @@ class Apps(Talks):
     def level(self, name) -> None:
         level.choose(self.conn, "apps", name)
         self.conn.commit()
+        am.empty_now()
 
     def ask(self, query, person="all", cursor="", home=True, token=None):
         row = self.conn.execute("SELECT name, scope, message_search FROM mcp_tokens WHERE id = %s", (token or self.token,)).fetchone()
@@ -84,6 +86,8 @@ def apps(conn, secrets, gate_open, no_presidio, monkeypatch):  # noqa: F811
     SWEPT.clear()
     anonymiser._sweep_cache_clear()
     monkeypatch.setattr(tealeaves.llm, "LLM", Model)
+    monkeypatch.setattr(server, "_later", lambda do: contextvars.copy_context().run(do))
+    monkeypatch.setattr(server, "MAKE_AGAIN_S", 0)
     return Apps(conn)
 
 
@@ -211,6 +215,8 @@ def change(apps, act, conn=None) -> None:
     elif act in level.LEVELS:
         level.choose(conn, "apps", act)
     conn.commit()
+    if act in ("off", "revoke", *level.LEVELS):  # as the pages do
+        am.empty_now()
 
 
 def elsewhere(apps, act) -> None:
@@ -384,7 +390,7 @@ def test_going_back_from_as_written_shuts_the_search_at_once(apps, to):
 
 def test_a_reader_cannot_keep_what_was_as_written_readable(apps, monkeypatch):
     """Another one reads the tables while the level goes back: they can't be emptied then, and no search looks at them."""
-    monkeypatch.setattr(am.clear, "__defaults__", (0.2,))
+    monkeypatch.setattr(am.tidy, "__defaults__", (0.2,))
     apps.level("as_written")
     apps.talk(apps.with_ben, "Ada Example came by with soup")
     apps.ready()
@@ -448,7 +454,10 @@ def test_the_last_one_turned_off_empties_it(apps, how):
     apps.talk(apps.with_ada, "soup")
     apps.ready()
     (lambda t: tokens.revoke(apps.conn, t) if how == "revoke" else tokens.set_message_search(apps.conn, t, "off"))(first)
+    apps.conn.commit()
+    am.empty_now()
     assert am.anything(apps.conn)
+    apps.conn.commit()
     change(apps, how)
     assert not am.anything(apps.conn) and not any(apps.conn.execute(f"SELECT EXISTS (SELECT 1 FROM {t})").fetchone()[0] for t in am.TABLES)
 
@@ -492,14 +501,21 @@ def test_an_answer_waits_for_your_ok_as_it_would_go(apps, on):
         apps.ask("soup")
 
 
-def test_an_answer_that_waits_goes_with_whoever_is_in_it(apps):
-    for on, text in (("careful", "Ada Example came by with soup"), ("as_written", "Ada Example came by with a stew")):
-        apps.level(on)
-        apps.talk(apps.with_ben, text)
-        apps.ready()
-        with pytest.raises(server.Refused, match="waits"):
-            apps.ask(text.split()[-1])
-    assert apps.conn.execute("SELECT count(*) FROM outbound_pending").fetchone()[0] == 2
+def waiting(apps, status="pending") -> list[tuple]:
+    """What waits for your OK, or was decided: (token, body)."""
+    apps.conn.commit()
+    return apps.conn.execute("SELECT token_id, payload->'body' FROM outbound_pending WHERE job_id IS NULL AND status = %s ORDER BY id", (status,)).fetchall()
+
+
+@pytest.mark.parametrize("on", LEVELS)
+def test_an_answer_that_waits_goes_with_whoever_is_in_it(apps, on):
+    """Also one with their name in it as it is, and nothing else: no conversation here is theirs, and nothing says who it names."""
+    apps.level(on)
+    apps.talk(apps.with_ben, "Ada Example came by with soup")
+    apps.ready()
+    with pytest.raises(server.Refused, match="waits"):
+        apps.ask("soup")
+    assert waiting(apps)
     forget.forget(apps.conn, apps.ada)
     assert apps.conn.execute("SELECT count(*) FROM outbound_pending").fetchone()[0] == 0
 
@@ -524,12 +540,6 @@ def test_only_so_many_wait_at_once(apps, monkeypatch):
     for word, why in (("soup", "waits for approval"), ("stew", "waits for approval"), ("broth", "2 answers wait")):
         with pytest.raises(server.Refused, match=why):
             apps.ask(word)
-
-
-def test_nothing_found_needs_no_ok(apps):
-    apps.talk(apps.with_ben, "soup")
-    apps.ready()
-    assert apps.ask("zeppelin")["total"] == 0
 
 
 # ---------------------------------------------------------------- the gate
@@ -641,7 +651,9 @@ def test_with_a_person_only_what_was_said_with_them(apps):
 
 @pytest.mark.parametrize("error, why", ((search.Busy, "busy"), (search.TooLong, "too long"), (search.NothingTyped, "at least one word")))
 def test_why_a_search_cannot_run_is_said(apps, monkeypatch, error, why):
+    apps.talk(apps.with_ben, "soup")
     apps.ready()
+    apps.never_ask()
 
     def fails(*a, **kw):
         raise error
@@ -755,7 +767,7 @@ def test_all_three_answers_show_with_what_they_do_and_no_is_chosen(apps, page):
     new = page.get("/apps").text.split('id="new-token-title"')[1]
     assert re.findall(r'name="message_search" value="(\w+)"( checked)?', new) == [("off", " checked"), ("own", ""), ("outside", "")]
     shown = flat("<main" + new)
-    for text in ("The app can't read them.", "Answers go to addresses on your network only.", "leaves your network, with stand-ins",
+    for text in ("The app can't read them.", "A call that shows an address outside your network is refused.", "leaves your network, with stand-ins",
                  "tealeaves can't see where an app's model runs, so it goes by what you say here. If you aren't sure, choose outside."):
         assert text in shown
     apps.level("as_written")
@@ -833,7 +845,7 @@ def test_requests_shows_the_answer_and_where_it_goes(apps, page):
     assert "when it asks the same again" in flat(page.post(f"/requests/waiting/{rid}", data={"action": "approve", "kind": "1"}).text) or True
     assert said(apps.ask("soup")) == ["my soup"]
     text = flat(page.get("/requests").text)
-    assert "MCP search messages, on your network, as you said" in text and "my soup" not in text and "to a connected app, until" in text
+    assert "MCP search messages, on your network, as you said" in text and "my soup" not in text and "to every app on your network, until" in text
 
 
 # ---------------------------------------------------------------- a whole archive, several at once, the jobs
@@ -1012,11 +1024,11 @@ def test_an_answer_names_the_token_that_asked_and_waits_for_it_alone(apps, page)
     with pytest.raises(server.Refused, match="waits"):   # the OK was for the other one
         apps.ask("soup", token=other)
     left = lambda: [t for t, in apps.conn.execute("SELECT token_id FROM outbound_pending ORDER BY token_id")]  # noqa: E731
+    assert left() == [first, other]   # the OK was for one answer
     tokens.set_message_search(apps.conn, other, "own")   # nothing new
-    assert left() == [first, with_own, other]
+    assert left() == [first, other]
     tokens.set_message_search(apps.conn, other, "outside")
-    assert left() == [first, with_own]
-    tokens.set_message_search(apps.conn, with_own, "off")
+    assert left() == [first]
     tokens.revoke(apps.conn, first)
     assert left() == []
 
@@ -1037,7 +1049,7 @@ def test_an_ok_for_apps_goes_by_their_level_and_not_by_the_outside_model(apps, p
     apps.conn.commit()
     assert "off now" not in requests._decide(rid, "approve_type")
     text = flat(page.get("/requests").text)
-    assert "to a connected app, until" in text and "off now" not in text
+    assert "to every app outside, until" in text and "off now" not in text
     cfg.set_state(apps.conn, outside_key.TARGET, "another")   # the outside model goes to another provider
     outside_key.settle(apps.conn, apps.c, new=True)
     apps.conn.commit()

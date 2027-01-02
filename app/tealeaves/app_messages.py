@@ -19,8 +19,12 @@ read it is a job of its own (READ_JOB), after all your own work, which gives way
 What must leave the index goes with its conversation in the index of your own search, by the triggers of migration 065 and the foreign
 key. Forget and a chat's delete also take out every conversation in which the person's stand-in is (forget_people).
 
+Taking access away never waits for any of this. Who turns a token off or lowers the level saves that by itself, and only then empties the
+tables (empty_now), or leaves it to the job: each search asks for both again before its answer goes.
+
 Who takes more than one lock takes them in this order: the writers' lock here (_writing), then those of chats.py (hold_people,
-hold_words), then rows. An answer takes hold_people, the people, the conversations and then their texts.
+hold_words), then TABLES in their order, then the answers that wait (outbound.hold_answers), then the state. An answer takes
+hold_people, the people, its token, the level, the texts and then the answers that wait.
 """
 from __future__ import annotations
 
@@ -64,7 +68,7 @@ JOB_CLEAR_WAIT_S = 10
 AT_ONCE = 200       # conversations whose texts are changed in one transaction, as a Forget waits for that
 MOST = 20           # conversations that a search gives
 SHOWN_CHARS = 400   # of a message in an answer
-TABLES = ("app_texts", "app_passages", "app_words", "app_words_due", "app_names")
+TABLES = ("app_texts", "app_passages", "app_words_due", "app_words", "app_names")
 
 # ---------------------------------------------------------------- how a search reads it
 
@@ -220,37 +224,77 @@ def progress(conn) -> Progress:
 
 # ---------------------------------------------------------------- emptying it
 
-def clear(conn, wait_s: int = CLEAR_WAIT_S) -> bool:
-    """Empty it, in the caller's transaction. False when somebody reads it for longer than that: then no search can read it any more, and
-    the job empties it."""
-    cfg.set_state(conn, STATE, None)
+def _empty(conn, wait_s: int) -> bool:
+    """Empty the tables, in the caller's transaction, who is _writing or has hold_people alone. False when somebody reads them for longer than that."""
     try:
         with conn.transaction():
             conn.execute(f"SET LOCAL lock_timeout = '{wait_s}s'")
             conn.execute(f"TRUNCATE {', '.join(TABLES)}")
             conn.execute("SET LOCAL lock_timeout TO DEFAULT")
-        return True
-    except (psycopg.errors.LockNotAvailable, psycopg.errors.ObjectInUse):
-        queue(conn)
+    except (psycopg.errors.LockNotAvailable, psycopg.errors.DeadlockDetected, psycopg.errors.ObjectInUse):
         return False
+    cfg.set_state(conn, STATE, None)
+    return True
 
 
-def not_wanted(conn) -> None:
-    """After a token was turned off or revoked: empty it if that was the last one."""
-    if not wanted(conn) and (anything(conn) or cfg.get_state(conn, STATE)):
-        clear(conn)
+def _useless(conn) -> bool:
+    """Whether what is here was made for nobody, or for the other kind of level."""
+    had = cfg.get_state(conn, STATE)
+    if not (had or anything(conn)):
+        return False
+    return not wanted(conn) or not had or bool(had.get("as_written")) != as_written(Config.load(conn))
+
+
+def tidy(conn, wait_s: int = CLEAR_WAIT_S) -> bool:
+    """Empty the tables if nobody needs what is there, in a transaction of its own. Commits. False when that can't be done now."""
+    conn.commit()
+    try:
+        if _useless(conn):
+            with _writing(conn, wait_s):
+                if _useless(conn) and not _empty(conn, wait_s):
+                    return False
+                conn.commit()
+        return True
+    except app_index.Waiting:
+        return False
+    finally:
+        conn.rollback()
+
+
+def empty_now() -> None:
+    """After a token was turned off or revoked, or the level changed, once that is saved: empty what nobody needs, or have the job do it.
+    Never raises, as the choice holds already. The worker looks for it too (queue_due)."""
+    try:
+        with db.tx() as conn:
+            if not tidy(conn) or wanted(conn) and not cfg.get_state(conn, STATE):
+                queue(conn)
+    except Exception as e:
+        log.warning("what connected apps searched is emptied later: %s", logs.what(e))
+
+
+def hold_texts(conn) -> None:
+    """To be held by who takes conversations out, before any other table here and before the answers that wait: the order of who empties them."""
+    conn.execute("LOCK TABLE app_texts IN ROW EXCLUSIVE MODE")
 
 
 def forget_people(conn, ids) -> None:
-    """Take out every conversation that has a stand-in of these people. Before their pseudonyms go, by who has hold_people alone and
-    hold_words. On As written their names stand there themselves, so all of it goes, and is made again without them."""
-    if (cfg.get_state(conn, STATE) or {}).get("as_written"):
-        if not clear(conn):
-            conn.execute("DELETE FROM app_texts")
+    """Take out every conversation that has a stand-in of these people, and their names. Before their pseudonyms go, by who has hold_people alone and
+    hold_words. On As written their names stand there themselves, so all of it goes, and is made again without them. All of it goes too
+    when nobody knows what it was made with."""
+    hold_texts(conn)
+    if not (ids := list(ids)) or not anything(conn):
         return
-    theirs = [r[0] for r in conn.execute("SELECT token FROM pseudonyms WHERE person_id = ANY(%s) AND kind = 'person'", (list(ids),))]
+    had = cfg.get_state(conn, STATE)
+    if not had or had.get("as_written"):
+        if not _empty(conn, CLEAR_WAIT_S):  # as somebody reads: that stops no delete
+            conn.execute("DELETE FROM app_texts")
+            conn.execute("DELETE FROM app_names")
+            cfg.set_state(conn, STATE, None)
+        return
+    theirs = [r[0] for r in conn.execute("SELECT token FROM pseudonyms WHERE person_id = ANY(%s) AND kind = 'person'", (ids,))]
     if theirs:
         conn.execute("DELETE FROM app_texts WHERE session_id = ANY(%s)", (_with_stand_ins(conn, theirs),))
+        conn.execute("DELETE FROM app_names WHERE stand_in = ANY(%s)", (theirs,))
 
 
 def _with_stand_ins(conn, stand_ins) -> list[int]:
@@ -324,7 +368,7 @@ def _hold(conn, c: Config, sessions: list[int], wait_s: int) -> bool:
                 conn.rollback()
                 raise app_index.Waiting from None
         time.sleep(0.1)
-    # After those locks: whoever turns it off, or changes the level, empties the tables in the same transaction (clear)
+    # Whoever turns it off or changes the level right after this empties the tables after us (tidy)
     now = Config.load(conn)
     return wanted(conn) and as_written(now) == as_written(c)
 
@@ -416,7 +460,7 @@ def _learn(conn, c: Config, now: Basis, wait_s: int) -> bool:
         return True
     if not had or now.names is None or had.get("as_written"):
         # Made on another level, or nobody knows with what. On As written also when someone was forgotten, kept out or let back in
-        done = clear(conn, JOB_CLEAR_WAIT_S)
+        done = _empty(conn, JOB_CLEAR_WAIT_S)
         conn.commit()
         if not done:
             return False
@@ -622,10 +666,7 @@ def work(conn, c: Config, llm, goes_first=lambda: None, with_model: bool = False
     """Bring the index in line with the names of now and read what isn't in it, for JOB_SECONDS. with_model: as the job that may ask your
     own model. Whether there is more to do for this job now. Raises jobs.GaveWay between two portions when goes_first() names a job."""
     if not wanted(conn):
-        if anything(conn) or cfg.get_state(conn, STATE):
-            conn.commit()
-            clear(conn, JOB_CLEAR_WAIT_S)
-        conn.commit()
+        tidy(conn, JOB_CLEAR_WAIT_S)
         return False
     try:
         with _writing(conn, JOB_WAIT_S):
@@ -696,11 +737,17 @@ def find(conn, c: Config, typed: str, person_id: int | None) -> Found:
     """Search the texts. Preparing when they don't fit what is known now: that is asked before typed is looked at. person_id: only what was
     said with them. Raises what search.find does."""
     digest = ready(conn, c)
+    conn.execute(f"LOCK TABLE {', '.join(TABLES)} IN ACCESS SHARE MODE")  # all at once: who empties them waits for none that a search needs next
     if not conn.execute("SELECT EXISTS (SELECT 1 FROM app_passages)").fetchone()[0]:
         raise Preparing
     lists = search.find(APPS, conn, an.TOKEN_RE.sub(" ", typed), person_id, names=False)
     found = lists["others" if person_id is None else "theirs"]
     return Found(digest, as_written(c), found.conversations, found.fitting)
+
+
+def nothing(conn, c: Config) -> Found:
+    """As find(), for a search that has no answer."""
+    return Found(ready(conn, c), as_written(c), [], None)
 
 
 def excerpt(text: str, at: int, chars: int = SHOWN_CHARS) -> str:

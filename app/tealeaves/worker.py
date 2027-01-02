@@ -388,6 +388,7 @@ def _pass(queue: str, conn, once: bool, models_only: bool, state: dict) -> str:
         if (n := outbound.release_budget_waits(conn, c)):
             log.info("the outside model budget has room again: %s waiting requests queued", n)
         jobs.drop_answers(conn)
+        outbound.drop_old_answers(conn)
         gate.try_presidio(conn, c)
         if (n := outbound.release_questions(conn, c)):
             log.info("your own model answers questions now: %s waiting questions queued", n)

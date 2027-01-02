@@ -78,7 +78,8 @@ def _waiting(conn, tz, pid: int | None = None, limit: int = 1, offset: int = 0) 
     for pid, job_type, dest, payload, reps, created, on, made, token in rows:
         body = payload.get("body", payload) if isinstance(payload, dict) else payload
         holds = payload.get("holds") if isinstance(payload, dict) else None
-        out.append({"id": pid, "kind": job_type, "title": outbound.purpose_label(job_type), "what": outbound.counts(body, holds),
+        nothing = job_type in outbound.NOTHING_FOUND and isinstance(body, dict) and not body.get("conversations")
+        out.append({"id": pid, "kind": job_type, "title": outbound.NOTHING_FOUND[job_type] if nothing else outbound.purpose_label(job_type), "nothing": nothing, "what": outbound.counts(body, holds),
                     "to": _goes_to(job_type, dest, outside_key.words(now.provider if outside_key.made_for(made, now) else ""), token),
                     "messages": job_type in outbound.MESSAGES.values(),
                     "tokens": max(1, len(json.dumps(body, ensure_ascii=False, default=str)) // 4),
@@ -87,10 +88,13 @@ def _waiting(conn, tz, pid: int | None = None, limit: int = 1, offset: int = 0) 
     return out
 
 
-def _waiting_kinds(conn, pid: int | None = None) -> list[tuple[str, int]]:
-    """Each kind of request on each privacy level, and how many of it wait for your OK, or only the one that a request is of:
-    approving one for its kind approves them all, also those on another page of the list."""
-    return [(outbound.purpose_label(kind) + (f" on {name}" if (name := _raised_name(on)) else ""), n) for kind, on, n in conn.execute(
+REACH = {"messages_own": "every app on your network", "messages_outside": "every app outside"}  # what an OK for one of these kinds is for
+
+
+def _waiting_kinds(conn, pid: int | None = None) -> list[tuple[str, int, str]]:
+    """Each kind of request on each privacy level, how many of it wait for your OK, and which apps an OK for the kind is for, or only the one that
+    a request is of: approving one for its kind approves them all, also those on another page of the list."""
+    return [(outbound.purpose_label(kind) + (f" on {name}" if (name := _raised_name(on)) else ""), n, REACH.get(kind, "")) for kind, on, n in conn.execute(
         """SELECT job_type, coalesce(level, 1), count(*) FROM outbound_pending p WHERE status = 'pending'
              AND (%s::bigint IS NULL OR (job_type, coalesce(level, 1)) = (SELECT job_type, coalesce(level, 1) FROM outbound_pending WHERE id = %s))
            GROUP BY 1, 2 ORDER BY count(*) DESC, 1, 2""", (pid, pid))]
@@ -315,7 +319,7 @@ def requests_page(request: Request):
         to = outside_key.target(conn, c)
         oks_for = outside_key.name_of_the_oks(conn, to)
         ctx = {"paged": paged, "kinds": _waiting_kinds(conn), "waiting": _waiting(conn, tz, limit=paged["size"], offset=paged["offset"]),
-               "approved": [{"kind": k, "title": outbound.purpose_label(k), "to": _goes_to(k, "outside", oks_for or "the outside model"), "on": was,
+               "approved": [{"kind": k, "title": outbound.purpose_label(k), "to": REACH.get(k) or _goes_to(k, "outside", oks_for or "the outside model"), "on": was,
                              "until": (at + timedelta(days=outbound.APPROVAL_DAYS)).astimezone(tz),
                              "asks_again": level.NAMES[was] if was != on["apps" if k in outbound.TO_APPS else "outside"] else ""}
                             for (k, was), at in sorted(outbound.approvals_by_level(conn).items(), key=lambda kv: kv[1])],
@@ -489,6 +493,7 @@ def _decide(pid: int, action: str) -> str:
     """Approve, approve the kind for 30 days, or decline one waiting request. Returns what to say."""
     with db.tx() as conn:
         conn.execute("SELECT 1 FROM outside_key WHERE id = 1 FOR SHARE")  # first, as a change of provider has it before the requests
+        outbound.hold_answers(conn)
         if action == "approve_type":  # all that it approves, in the order that the change takes them
             conn.execute("""SELECT 1 FROM outbound_pending p WHERE status = 'pending' AND (job_type, coalesce(level, 1)) =
                               (SELECT job_type, coalesce(level, 1) FROM outbound_pending WHERE id = %s) ORDER BY id FOR UPDATE OF p""", (pid,))
@@ -518,8 +523,8 @@ def _decide(pid: int, action: str) -> str:
             conn.execute("UPDATE jobs SET status = 'pending', run_after = now(), attempts = 0 WHERE id = %s", (job_id,))
             now = level.now(conn, "apps" if job_type in outbound.TO_APPS else "outside")
             while_on = "" if on == now == level.CAREFUL else f" on {level.NAMES[on]}" + ("" if on == now else ", which is off now")
-            return (f"Approved. {label} requests go without asking for {outbound.APPROVAL_DAYS} days{while_on}.{too}"
-                    if action == "approve_type" else "Approved. The app gets it when it asks the same again." if job_type in outbound.MESSAGES.values()
+            return (f"Approved. {f'Answers to {REACH[job_type]}' if job_type in REACH else f'{label} requests'} go without asking for {outbound.APPROVAL_DAYS} days{while_on}.{too}"
+                    if action == "approve_type" else "Approved. The app gets it once, when it asks the same again." if job_type in outbound.MESSAGES.values()
                     else "Approved. It goes out once, exactly as previewed.")
         conn.execute("UPDATE outbound_pending SET status = 'rejected', decided_at = now() WHERE id = %s", (pid,))
         if optional:  # the rest of its job goes on without it
