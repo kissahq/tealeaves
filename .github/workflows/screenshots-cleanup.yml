@@ -1,0 +1,43 @@
+# Keeps the list of folders in the pictures' repository short, and says when that repository has grown too big (#597).
+# A pull request's folder goes 30 days after it was closed; app/tools/screenshots_cleanup.py has all the rules. Links to
+# pictures by commit go on working. It is a dry run, which only lists what would go in the run's summary, until the
+# repository variable PICTURES_CLEANUP is "on". Over 5 GB the run fails: docs/developer/releasing.md has the steps.
+name: Screenshots clean-up
+
+on:
+  schedule:
+    - cron: "17 19 * * *"   # 03:17 in Singapore
+  workflow_dispatch:
+    inputs:
+      past_half:
+        description: Go on when more than half of the folders would go. Read the list of the last run first.
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: screenshots-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Finished pull requests' pictures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read        # this repository's files and branches
+      pull-requests: read   # which are open, and when the others were closed
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Nothing is installed in this job, as it gets the key. A dry run does without the key.
+      - name: Take out the folders nobody needs any more, and check the size
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REALLY: ${{ vars.PICTURES_CLEANUP }}
+          PAST_HALF: ${{ inputs.past_half }}
+          DEPLOY_KEY: ${{ vars.PICTURES_CLEANUP == 'on' && secrets.PICTURES_DEPLOY_KEY || '' }}   # writes to that repository only
+        run: python3 app/tools/screenshots_cleanup.py

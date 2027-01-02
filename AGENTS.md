@@ -25,8 +25,8 @@ exports planned). The app is in `app/`, the docs in `docs/`, sorted by who reads
 - CI's Screenshots workflow takes every page on the demo seed at desktop width and 390px and commits those that differ
   from `main`'s to the repository `kissahq/tealeaves-pictures`, in a folder per PR (`pr-N`). The before picture is in
   the folder `main` of the same commit, and the folder's README shows both side by side. Use those for before and after
-  pictures. Link to them by commit, as the run's summary does: a folder is replaced by the PR's next run, but its
-  commits are kept. Older pictures are in `kissahq/tealeaves-screenshots`.
+  pictures. Link to them by commit, as the run's summary does: a folder is replaced by the PR's next run and
+  goes 30 days after the PR was closed, but its commits are kept. Older pictures are in `kissahq/tealeaves-screenshots`.
 
 ## How work runs
 - One issue per change, one PR per issue, branched from main. No stacked PRs. An agent has at most three PRs of new
