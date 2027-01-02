@@ -86,7 +86,7 @@
 <label class="appfield">Stops working<select name="expires">
 {% for key, label in expiry.items() %}<option value="{{ key }}"{% if (form.expires or '') == key %} selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
 {{ may_search('new', form.message_search or 'off') }}
-{% if messages.size %}<p class="muted" data-key="messages-takes">Before an app can search them, messages are prepared{{ ' by your own model, which can take days, the newest first' if messages.reads else ', which takes minutes' }}. That needs about {{ messages.size }} on the disk.</p>{% endif %}
+{% if messages.size %}<p class="muted" data-key="messages-takes">Before an app can search them, messages are prepared{{ ' by your own model, which can take days, the newest first' if messages.reads else ', which takes minutes' if messages.as_written else ', which can take hours' }}. That needs about {{ messages.size }} on the disk.</p>{% endif %}
 <button class="primary"{{ off('apps', 'demo-new-token') }}>New token</button>
 <details class="scope pick"><summary>Pick tools one by one</summary>
 {% for name, label in tools.items() %}<label><input type="checkbox" name="tool" value="{{ name }}"{% if name not in check_tools %} checked{% endif %}> {{ label }}</label>{% endfor %}

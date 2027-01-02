@@ -114,7 +114,7 @@ a call came from. An address of Tailscale or another VPN counts as outside here,
 - **The words, not the meaning:** other forms of a word and small misspellings are found, `film` doesn't find "movie".
 - **Before the first search** tealeaves prepares the messages. On Careful your own model reads each one, the newest first, which can take
     days with many messages. The app can search what is ready, and the Apps page says how far back that is. Where your own model doesn't read
-    them, as on As written, it takes minutes. It needs about 320 MB on the disk for each million messages.
+    them, the other checks still do, which can take hours. On As written it takes minutes. It needs about 320 MB on the disk for each million messages.
 - **Changing the privacy level to or from As written** stops these searches at once, until the messages are prepared for the new level.
 
 ## Checks by the reviewing model
