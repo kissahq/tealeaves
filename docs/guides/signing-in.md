@@ -28,6 +28,7 @@ Any OpenID Connect provider works.
 3. Sign in through the provider. A new account waits until an admin lets it in: sign in as `admin`, open Settings,
     Account, Sign-in, and choose Make admin, Make user or Turn away. A user reads every page but the admin ones and changes
     nothing but how many rows their own lists show and their own recent searches.
+    **Whoever you let in can read all your chats.** Someone who wants tealeaves for their own chats needs an install of their own.
 4. If you like, turn the built-in admin off on the same page. That is allowed only while a single sign-on account is an
     admin, so you can't lock yourself out.
 
