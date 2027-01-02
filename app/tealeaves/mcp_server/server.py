@@ -22,6 +22,7 @@ import hmac
 import json
 import logging
 import os
+import random
 import re
 import threading
 import time
@@ -1136,13 +1137,17 @@ class _Asked:
 
 
 MAKE_TRIES, MAKE_AGAIN_S = 5, 2  # of an answer that is made for you to look at, where other work was in its way
+MAKE_WITHIN_S = 10  # and that is begun within
 _making: dict[int, set[str]] = {}  # {token: the questions whose answers are being made for you to look at}
 _making_now = threading.Lock()
 _maker = ThreadPoolExecutor(2, thread_name_prefix="answers-for-your-ok")
 
 
 def _later(do: Callable[[], None]) -> None:
-    _maker.submit(contextvars.copy_context().run, do)
+    """After a time by chance, so that an app can't tell by its next calls how much work there was."""
+    timer = threading.Timer(random.uniform(0, MAKE_WITHIN_S), _maker.submit, (contextvars.copy_context().run, do))
+    timer.daemon = True
+    timer.start()
 
 
 def _ask_first(conn, c, asked: _Asked) -> bool:

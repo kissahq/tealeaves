@@ -131,7 +131,7 @@ With one of these, choose outside unless you know where each app's model runs.
     people that you keep out.
 - **Names:** on the privacy levels Careful and My own decision they are stand-ins, as in every answer, and a typed name finds nothing because of it.
     On [As written](../reference/how-names-are-replaced.md#as-written) the messages go as they are, and a name finds who is called so.
-- **Your OK:** each answer waits on Requests first, where you see it as it would go and which token asked. One that found nothing waits too, so
+- **Your OK:** each answer waits on Requests first, where you see it as it would go and which token asked. It is there some seconds after the app asked. One that found nothing waits too, so
     an app learns nothing before you said yes. The app asks the same again once you approved it, and gets it once. Up to ten of a token's questions wait
     at a time. You can also let every app on your network, or every app outside, go without asking for 30 days. **Stop** on Requests ends that at once.
 - **The words, not the meaning:** other forms of a word and small misspellings are found, `film` doesn't find "movie".

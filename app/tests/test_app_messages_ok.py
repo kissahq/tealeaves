@@ -306,6 +306,7 @@ def test_it_is_made_after_the_call(apps, monkeypatch):
     monkeypatch.setattr(server, "_search_messages", lambda asked, first, keep: (done.set(), (asked.typed, first, keep))[1])
     monkeypatch.setattr(am, "ready", lambda *a: "x")
     monkeypatch.setattr(server, "MAKE_AGAIN_S", 0)
+    monkeypatch.setattr(server, "MAKE_WITHIN_S", 1)
     assert told(apps, "soup") == server.WAITS
     assert done.wait(10)
 
